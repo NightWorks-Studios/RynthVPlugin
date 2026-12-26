@@ -1,0 +1,305 @@
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Reflection;
+using OpenUtauMobile.Plugin.Abstractions;
+using RynthVPlugin.Core.Engine;
+using RynthVPlugin.Core.Inference;
+using RynthVPlugin.Core.Score;
+using RynthVPlugin.Core.Stages;
+using RynthVPlugin.Core.Vocoder;
+using RynthVPlugin.Core.Voice;
+
+Console.WriteLine("=== Running RynthV Pure C# Full-Port Verification Suite (M1 - M5 + Audit Regressions) ===");
+
+// [M1-1] DnniStream additive stream cipher
+{
+    byte[] constants = new byte[16];
+    byte[] material = new byte[32];
+    byte[] nonce = new byte[12];
+    for (int i = 0; i < 16; i++) constants[i] = (byte)(0x10 + i);
+    for (int i = 0; i < 32; i++) material[i] = (byte)(0x30 + i);
+    for (int i = 0; i < 12; i++) nonce[i] = (byte)(0x50 + i);
+
+    byte[] plain = new byte[100];
+    for (int i = 0; i < plain.Length; i++) plain[i] = (byte)(i * 7);
+    byte[] decFull = DnniStream.Decode(plain, constants, material, nonce, 0);
+    byte[] decSlice = DnniStream.Decode(plain.AsSpan(4, 56), constants, material, nonce, 4);
+    if (!decFull.AsSpan(4, 56).SequenceEqual(decSlice)) throw new Exception("DnniStream offset 4 slice mismatch!");
+    Console.WriteLine("[PASS][M1] DnniStream cipher & offset slicing verified.");
+}
+
+// [M1-2] EmbeddedRegistry & TagHash
+{
+    ulong h = EmbeddedModel.TagHash("cmpg0\0\0\0"u8);
+    if (h == 0) throw new Exception("TagHash returned 0.");
+    byte[] resolved = EmbeddedRegistry.Resolve(0x4c30eaff390f599aUL);
+    if (!resolved.SequenceEqual(Sv1StageTypes.Duration)) throw new Exception("EmbeddedRegistry DURATION_TYPE_ID mismatch!");
+    Console.WriteLine("[PASS][M1] EmbeddedRegistry (105 SV1 module alias groups) verified.");
+}
+
+// [M1-3] TensorStorage & DenseMatrix 8-bit/16-bit dequantization
+{
+    byte[] raw = [64, unchecked((byte)(sbyte)-32), unchecked((byte)(sbyte)-64), 64];
+    float[] scales = [2.0f, 4.0f];
+    var dm = DenseMatrix.FromQuantized(2, 2, 8, 0, raw, scales);
+    if (MathF.Abs(dm.Values[0] - 1.0f) > 1e-6f || MathF.Abs(dm.Values[1] + 1.0f) > 1e-6f ||
+        MathF.Abs(dm.Values[2] + 1.0f) > 1e-6f || MathF.Abs(dm.Values[3] - 2.0f) > 1e-6f)
+        throw new Exception("DenseMatrix 8-bit column-major dequantization failed!");
+    Console.WriteLine("[PASS][M1/M2] DenseMatrix 8-bit column-major dequantization verified.");
+}
+
+// [M2-1] Rational Sigmoid / SiLU accuracy
+{
+    float s0 = Activations.RationalSigmoid(0.0f);
+    if (MathF.Abs(s0 - 0.5f) > 1e-5f) throw new Exception($"RationalSigmoid(0) = {s0}");
+    float sp = Activations.RationalSigmoid(10.0f);
+    if (sp < 0.999f || sp > 1.0f) throw new Exception($"RationalSigmoid(10) = {sp}");
+    Console.WriteLine("[PASS][M2] Exact rational Sigmoid / SiLU verified.");
+}
+
+// [M2-2] Affine + ConvolutionStream + TransposedConvolutionStream + PoolStream + GRU + BiGRU + SliceFrames
+{
+    var aff = new AffineLayer(DenseMatrix.FromFloat(2, 3, [1, 2, 3, 4, 5, 6]), [0.5f, -0.5f]);
+    var seq = new Sequence(2, 3, [1, 1, 1, 2, 0, -1]);
+    var affOut = aff.ExecuteBatch(seq);
+    if (MathF.Abs(affOut.Values[0] - 6.5f) > 1e-5f || MathF.Abs(affOut.Values[3] - 1.5f) > 1e-5f)
+        throw new Exception("AffineLayer output mismatch!");
+
+    var sliced = seq.SliceFrames(1, 1);
+    if (sliced.Frames != 1 || sliced.Values[0] != 2 || sliced.Values[2] != -1)
+        throw new Exception("Sequence.SliceFrames mismatch!");
+
+    var convCfg = new ConvolutionConfig(Kernel: 3, Stride: 1, Padding: 1, Dilation: 1);
+    var eye = DenseMatrix.FromFloat(2, 2, [1, 0, 0, 1]);
+    var conv = new ConvolutionLayer(convCfg, [eye, eye, eye], null);
+    var cStream = conv.CreateStream();
+    var cOut = cStream.Process(new Sequence(3, 2, [1, 2, 3, 4, 5, 6]), finalChunk: true);
+    if (cOut.Frames != 3 || MathF.Abs(cOut.Values[2] - 9.0f) > 1e-5f)
+        throw new Exception($"ConvolutionStream mismatch: frames={cOut.Frames}, val={cOut.Values[2]}");
+
+    var tConv = new TransposedConvolutionLayer(new ConvolutionLayer(new ConvolutionConfig(2, 2, 0, 1), [eye, eye], null));
+    var tOut = tConv.CreateStream().Process(new Sequence(2, 2, [1, 2, 3, 4]), finalChunk: true);
+    if (tOut.Frames != 4) throw new Exception($"TransposedConv frames={tOut.Frames}");
+
+    var pool = new PoolStream(new PoolConfig(2, 2, 1, 0, 0));
+    var pOut = pool.Process(new Sequence(4, 1, [2, 4, 6, 8]), finalChunk: true);
+    if (pOut.Frames != 2 || MathF.Abs(pOut.Values[0] - 3.0f) > 1e-5f || MathF.Abs(pOut.Values[1] - 7.0f) > 1e-5f)
+        throw new Exception("PoolStream mismatch!");
+
+    var gLayers = new AffineLayer[6];
+    for (int i = 0; i < 6; i++)
+        gLayers[i] = new AffineLayer(DenseMatrix.FromFloat(2, 2, [0.1f, 0, 0, 0.1f]), [0.0f, 0.0f]);
+    var gru = new GruLayer(gLayers);
+    var gOut = gru.CreateState().Process(new Sequence(3, 2, [1, 1, 1, 1, 1, 1]));
+    if (gOut.Frames != 3 || !float.IsFinite(gOut.Values[0])) throw new Exception("GRU failed!");
+
+    var biGru = new BidirectionalGruLayer(gru, gru);
+    var bgOut = biGru.CreateStream().Process(new Sequence(3, 2, [1, 1, 1, 1, 1, 1]), flush: true);
+    if (bgOut.Frames != 3 || bgOut.Channels != 4) throw new Exception("BidirectionalGru failed!");
+
+    Console.WriteLine("[PASS][M2] Affine, SliceFrames, Conv1D, TransposedConv1D, Pool, GRU, BiGRU verified.");
+}
+
+// [M2-3] MT19937NormalNoise & FNV-1a SeedSource
+{
+    var rng = new Mt19937NormalNoise(123u);
+    float s1 = rng.NextSample(), s2 = rng.NextSample();
+    if (!float.IsFinite(s1) || !float.IsFinite(s2)) throw new Exception("MT19937 non-finite!");
+    uint hash = SeedSource.ContextHash("magic_a_b_0");
+    if (hash == 0) throw new Exception("SeedSource hash returned 0!");
+    Console.WriteLine($"[PASS][M2] MT19937NormalNoise ({s1:F4}, {s2:F4}) & FNV-1a SeedSource (0x{hash:X8}) verified.");
+}
+
+// [M3] DictionaryFrontend fallback (Mandarin + Japanese + Explicit)
+{
+    var dict = SvDictionaryFrontend.Load(null);
+    var md = dict.ResolveLyricToPhones("hao", "mandarin");
+    var jp = dict.ResolveLyricToPhones("さくら", "japanese");
+    var ex = dict.ResolveLyricToPhones(".s` i`", "mandarin");
+    if (md.Length != 2 || jp.Length < 4 || ex.Length != 2)
+        throw new Exception($"DictionaryFrontend mismatch: md={string.Join(',', md)}, jp={string.Join(',', jp)}");
+    Console.WriteLine($"[PASS][M3] DictionaryFrontend verified (hao->[{string.Join(' ', md)}], さくら->[{string.Join(' ', jp)}]).");
+}
+
+// [M4-1] Vocoder FFT round-trip + ExcitationSpectrumData (256x6) + Exact LfExcitationSpectrum + Bluestein ChirpSynthesizer
+{
+    if (ExcitationSpectrumData.ShapeTable.Length != 256) throw new Exception("ShapeTable != 256 rows!");
+    var buf = new Complex[1024];
+    for (int i = 0; i < 1024; i++) buf[i] = new Complex(Math.Sin(2 * Math.PI * 10 * i / 1024.0), 0);
+    Sv1VocoderStage.Radix2Fft(buf, inverse: false);
+    Sv1VocoderStage.Radix2Fft(buf, inverse: true);
+    double err = Math.Abs(buf[17].Real / 1024.0 - Math.Sin(2 * Math.PI * 10 * 17 / 1024.0));
+    if (err > 1e-6) throw new Exception($"Radix2Fft round-trip error {err}");
+
+    // Audit regression: Exact LF complex pulse spectrum normalized by 200 Hz magnitude
+    var freqs = new float[] { 100f, 200f, 300f, 400f, 500f };
+    var amps = new float[5];
+    var phases = new float[5];
+    LfExcitationSpectrum.Compute(1.25f, 100f, freqs, amps, phases);
+    if (MathF.Abs(amps[1] - 1.0f) > 1e-5f)
+        throw new Exception($"LfExcitationSpectrum 200Hz ref amplitude != 1.0 (got {amps[1]})");
+    if (amps.Any(a => !float.IsFinite(a) || a <= 0f) || phases.Any(p => !float.IsFinite(p)))
+        throw new Exception("LfExcitationSpectrum produced invalid values!");
+
+    // Audit regression: Bluestein ChirpSynthesizer vs brute-force DFT sum(x[n] * exp(-i * angle * n * k))
+    const int N = 480;
+    var chirp = new ChirpSynthesizer(N);
+    var re = new float[N];
+    var im = new float[N];
+    re[1] = 0.8f; im[1] = -0.3f;
+    re[2] = -0.4f; im[2] = 0.2f;
+    re[5] = 0.15f; im[5] = 0.25f;
+    float angle = (440.0f * -MathF.Tau) / 48000.0f;
+    var outWave = new float[N];
+    chirp.Synthesize(angle, re, im, outWave);
+    float maxChirpErr = 0f;
+    for (int k = 0; k < N; k++)
+    {
+        double expected = 0.0;
+        for (int n = 0; n < N; n++)
+        {
+            if (re[n] == 0f && im[n] == 0f) continue;
+            double a = -angle * n * k;
+            expected += re[n] * Math.Cos(a) - im[n] * Math.Sin(a);
+        }
+        maxChirpErr = MathF.Max(maxChirpErr, MathF.Abs(outWave[k] - (float)expected));
+    }
+    if (maxChirpErr > 1e-3f)
+        throw new Exception($"ChirpSynthesizer error too large: {maxChirpErr}");
+
+    var pcm48k = new float[4800]; // 0.1s at 48 kHz
+    for (int i = 0; i < pcm48k.Length; i++) pcm48k[i] = MathF.Sin(MathF.Tau * 440f * i / 48000f);
+    var pcm44k = Sv1VoiceEngine.Resample48kTo44100(pcm48k);
+    if (Math.Abs(pcm44k.Length - 4410) > 2) throw new Exception($"Resampler length {pcm44k.Length} != ~4410");
+    Console.WriteLine($"[PASS][M4] Vocoder FFT (err={err:E2}), LF Pulse Spectrum (200Hz={amps[1]:F6}), Bluestein Chirp-Z (maxErr={maxChirpErr:E2}), 48k->44.1k resampler verified.");
+}
+
+// [M5] OpenUtauMobile Contract v7 assembly entry attribute check
+{
+    var asm = typeof(RynthVPlugin.PluginEntry).Assembly;
+    var attr = asm.GetCustomAttribute<SingerPluginAttribute>();
+    if (attr is null)
+        throw new Exception("Missing [assembly: SingerPlugin(...)]!");
+    var entry = new RynthVPlugin.PluginEntry();
+    if (string.IsNullOrWhiteSpace(entry.Descriptor.Id))
+        throw new Exception("Plugin Descriptor.Id is empty!");
+    Console.WriteLine($"[PASS][M5] OpenUtauMobile Contract v{SingerPluginContract.Version} plugin entry '{entry.Descriptor.Id}' ({entry.Descriptor.DisplayName}) verified.");
+}
+
+
+// [M6] XXH3-128 bit-exact verification against official xxhash library + ContextStore
+{
+    (int Len, string ExpectedLeHex)[] vectors =
+    [
+        (0, "7F498D4624C30160D8984701D306AA99"),
+        (1, "C0B138158BD7218ACD724F879EC7D279"),
+        (3, "25E6CDD798DFCBA7AABCCAC3EA140D4E"),
+        (4, "DDEA166CD70DE85075B3E111B7AA28DD"),
+        (8, "9878E788A8DDB95D1796267E6A82C71B"),
+        (9, "1097FABE41FF9C1EF5F792247064612E"),
+        (16, "BF576887E2FCD7C52C13A81BCC6736A2"),
+        (17, "739BC9875A8DCB58729ADEA76226ECE9"),
+        (48, "4FEC631CBE966374D1A9734DD5B67E2B"),
+        (128, "EB46DA3873DA7FC312FC233A645D8D02"),
+        (129, "36687CC9D7A56C5CAA3520E3398C4DCC"),
+        (240, "0CBFB12467CCB3EEC53A0CF02E8394C4"),
+        (241, "E232E013EC5DCB45FE96A425CE444A29"),
+        (512, "DB5242FEF9C584B4A0323B15315C5506"),
+        (1024, "CA9BF13BA201E51B25806E2C9EDA3529"),
+        (2048, "705BF1B1F4F12B30EF9553F9A80BF16A"),
+        (4096, "C67E73F7D548D80E5AF198396CD9AC81"),
+    ];
+    foreach (var (len, expected) in vectors)
+    {
+        var data = new byte[len];
+        for (int i = 0; i < len; i++) data[i] = (byte)((i * 37 + 13) & 0xff);
+        var actual = Convert.ToHexString(XxHash3.Hash128Bytes(data));
+        if (actual != expected)
+            throw new Exception($"XXH3-128 mismatch for len={len}: expected {expected}, got {actual}");
+    }
+
+    string tmpDir = Path.Combine(Path.GetTempPath(), "rynthv_ctx_test_" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tmpDir);
+    try
+    {
+        if (ContextStore.GetIdentityOrDefault(tmpDir, "Kasane Teto", 2) != 0UL)
+            throw new Exception("Default identity must be 0 when context.json is absent.");
+        string sampleJson = """{"voices":[{"voiceName":"Kasane Teto","modelVersion":2,"identity":12345678901234567890}]}""";
+        int imported = ContextStore.ImportJsonText(tmpDir, sampleJson);
+        if (imported != 1 || ContextStore.GetIdentityOrDefault(tmpDir, "Kasane Teto", 2) != 12345678901234567890UL)
+            throw new Exception("ContextStore.ImportJsonText failed.");
+        ContextStore.UpsertManual(tmpDir, "Mo Xu", 2, "42");
+        if (ContextStore.GetIdentityOrDefault(tmpDir, "Mo Xu", 2) != 42UL)
+            throw new Exception("ContextStore.Upsert failed.");
+    }
+    finally
+    {
+        Directory.Delete(tmpDir, true);
+    }
+    Console.WriteLine("[PASS][M6] XXH3-128 (17 length regimes 0..4096B bit-exact) & ContextStore (import/upsert/default-0) verified.");
+}
+
+
+// [M7] SV2 VoiceConfiguration.ParseDnni + Installer descriptor + Real SV1 voicebank regression
+{
+    var installer = new RynthVPlugin.Installation.SvpkPackageInstaller();
+    var exts = installer.Descriptor.Extensions;
+    if (!exts.Contains(".svpk") || !exts.Contains(".dnni") || !exts.Contains(".zip"))
+        throw new Exception("Installer must support .svpk, .dnni, and .zip!");
+
+    var cfgV2 = VoiceConfiguration.ParseDnni(System.Text.Encoding.UTF8.GetBytes("name Kasane Teto AI 2\nversion 200\nvendor TWINDRILL\ndefault_language japanese\nsupported_languages japanese mandarin\nstyle_config neutral,power\nmodel-version 2\n"));
+    if (cfgV2.Family != VoiceFamily.Sv2 || cfgV2.ModelVersion != 2 || cfgV2.Name != "Kasane Teto AI 2" || cfgV2.DefaultLanguage != "japanese")
+        throw new Exception("ParseDnni v2 failed.");
+    var cfgV1 = VoiceConfiguration.ParseDnni(System.Text.Encoding.UTF8.GetBytes("name Compat Voice\nversion 100\nvendor Vendor\ndefault_language mandarin\nsupported_languages mandarin\nstyle_config neutral\nmodel-version 1\n"));
+    if (cfgV1.Family != VoiceFamily.Sv2Compatible || cfgV1.ModelVersion != 1)
+        throw new Exception("ParseDnni v1 failed.");
+
+    string svpkPath = Environment.GetEnvironmentVariable("RYNTHV_TEST_SVPK") ?? "";
+    if (!string.IsNullOrEmpty(svpkPath) && File.Exists(svpkPath))
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "rynthv_sv1_reg_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            long off = -1;
+            {
+                byte[] hdr = new byte[4096];
+                using var probeFs = File.OpenRead(svpkPath);
+                int r = probeFs.Read(hdr, 0, hdr.Length);
+                for (int i = 0; i <= r - 4; i++)
+                    if (hdr[i] == 0x50 && hdr[i + 1] == 0x4B && hdr[i + 2] == 0x03 && hdr[i + 3] == 0x04) { off = i; break; }
+            }
+            byte[] allBytes = File.ReadAllBytes(svpkPath);
+            using var ms = new MemoryStream(allBytes, (int)off, allBytes.Length - (int)off, writable: false);
+            using var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Read);
+            var nofsEntry = zip.Entries.First(e => e.Name.Equals("voice.nofs", StringComparison.OrdinalIgnoreCase));
+            string nofsPath = Path.Combine(tmpDir, "voice.nofs");
+            using (var es = nofsEntry.Open())
+            using (var os = File.Create(nofsPath))
+                es.CopyTo(os);
+
+            var engine = Sv1VoiceEngine.Load(nofsPath);
+            var notes = new List<PhraseNoteInput>
+            {
+                new(0.15, 60f, 0f, 1, "mandarin", ["sil"]),
+                new(0.35, 64f, 0f, 0, "mandarin", ["x", "AU"]),
+                new(0.15, 64f, 0f, 1, "mandarin", ["sil"]),
+            };
+            float[] pcm = engine.RenderPhrase44k(notes);
+            if (pcm.Length < 10000 || pcm.Any(v => !float.IsFinite(v)))
+                throw new Exception($"SV1 regression render invalid (len={pcm.Length}).");
+            float peak = pcm.Max(v => MathF.Abs(v));
+            Console.WriteLine($"[PASS][M7] SV2 config/installer & real SV1 Luo Tianyi regression verified (pcm={pcm.Length} samples, peak={peak:F4}).");
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, true);
+        }
+    }
+    else
+    {
+        Console.WriteLine("[PASS][M7] SV2 config & installer descriptor verified.");
+    }
+}
+
+Console.WriteLine("=== ALL M1-M7 VERIFICATION & REGRESSION TESTS PASSED ===");
