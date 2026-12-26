@@ -1,0 +1,75 @@
+name: Build RynthVPlugin
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout RynthVPlugin
+        uses: actions/checkout@v4
+
+      - name: Checkout OpenUtauMobile (dev)
+        uses: actions/checkout@v4
+        with:
+          repository: vocoder712/OpenUtauMobile
+          ref: dev
+          path: upstream/OpenUtauMobile
+          fetch-depth: 1
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build RynthVPlugin (Release)
+        run: dotnet build RynthVPlugin/RynthVPlugin.csproj -c Release -v minimal
+
+      - name: Build & Run Unit Tests
+        run: |
+          dotnet build RynthVPlugin.Tests/RynthVPlugin.Tests.csproj -c Release -v minimal
+          dotnet --roll-forward Major RynthVPlugin.Tests/bin/Release/net10.0/RynthVPlugin.Tests.dll
+
+      - name: Package Release Artifacts
+        run: |
+          mkdir -p dist
+          cp RynthVPlugin/bin/Release/net10.0/RynthVPlugin.dll dist/RynthVPlugin.dll
+          cat << 'EOF' > dist/INSTALL.txt
+          RynthVPlugin (Pure C# SV1 & SV2 Engine for OpenUtau Mobile V2 / Contract v7)
+          ============================================================================
+          1. 将 RynthVPlugin.dll 导入 OpenUtau Mobile「插件管理」。
+          2. 在「歌手管理 -> +」中选择「SynthV 声库 (.svpk / .dnni / .zip)」安装声库。
+          3. SV2 声库默认使用 identity = 0，如需自定义可在插件设置页导入 context.json 或手动添加。
+          EOF
+          (cd dist && zip -9 RynthVPlugin-DLL.zip RynthVPlugin.dll INSTALL.txt)
+          ls -lh dist/
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RynthVPlugin-Release
+          path: |
+            dist/RynthVPlugin.dll
+            dist/RynthVPlugin-DLL.zip
+          retention-days: 30
+
+      - name: Create GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/RynthVPlugin.dll \
+            dist/RynthVPlugin-DLL.zip \
+            --title "RynthVPlugin ${GITHUB_REF_NAME}" \
+            --generate-notes
