@@ -1,0 +1,23 @@
+# .NET build outputs
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+.vscode/
+
+# Cloned upstream dependencies (fetched by CI or local build)
+upstream/
+
+# Voicebank binaries & local data
+*.svpk
+*.dnni
+*.nofs
+*.wav
+context.json
+sv-dicts/
+
+# Packaging artifacts
+dist/
+*.zip
