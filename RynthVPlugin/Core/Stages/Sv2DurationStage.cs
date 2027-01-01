@@ -141,7 +141,7 @@ public sealed class Sv2DurationStage
         double[] impulseValues = ComputeMaximumIndex(boundary.Values, _impulseValueBins, phones.Count);
         float[] impulsePositions = ComputeExpectedIndex(transition.Values, _impulsePosBins, phones.Count);
 
-        var duration = Postprocess(_tree, FrontendTypeId, notes, scalars, phones);
+        var duration = Postprocess(_tree, FrontendTypeId, notes, scalars, phones, isSv2: true);
         return new Sv2DurationResult
         {
             Phones = phones,
@@ -226,12 +226,24 @@ public sealed class Sv2DurationStage
         return new Sequence(phones.Count, featWidth, buf.ToArray());
     }
 
+    /// <summary>
+    /// Default SV2 duration-logit bias (ln(0.8)) applied to obstruents (stop/affricate/fricative/aspirate)
+    /// before per-record softmax (exact port of rynthvx stages/duration/frontend.rs).
+    /// </summary>
+    public const float ObstruentBias = -0.22314355f;
+
+    public static float ToSv2AllocationScalar(float rawScalar) => rawScalar * 0.5f + 0.5f;
+
+    public static bool IsObstruentClass(string? sourceClass)
+        => sourceClass is "stop" or "affricate" or "fricative" or "aspirate";
+
     internal static DurationPrediction Postprocess(
         PreparedTree tree,
         byte[] expectedFrontendType,
         IReadOnlyList<PhraseNoteInput> notes,
         float[] rawScalars,
-        IReadOnlyList<PhoneFeatureEntry> phoneFeatures)
+        IReadOnlyList<PhoneFeatureEntry> phoneFeatures,
+        bool isSv2 = true)
     {
         var root = tree.RawNodes[tree.Root];
         var feNode = tree.RawNodes[root.Children[0]];
@@ -242,7 +254,20 @@ public sealed class Sv2DurationStage
 
         var transformed = new float[rawScalars.Length];
         for (int i = 0; i < rawScalars.Length; i++)
-            transformed[i] = outNorm.Layer.DenormalizeScalar(0, rawScalars[i]);
+        {
+            float scalar = isSv2 ? ToSv2AllocationScalar(rawScalars[i]) : rawScalars[i];
+            float logit = outNorm.Layer.DenormalizeScalar(0, scalar);
+            if (isSv2 && i < phoneFeatures.Count)
+            {
+                var pf = phoneFeatures[i];
+                string tok = notes[pf.RecordIndex].PhoneTokens[pf.LeftIndex];
+                if (tok != "sil" && IsObstruentClass(pf.Resolved.SourceClass))
+                {
+                    logit += ObstruentBias;
+                }
+            }
+            transformed[i] = logit;
+        }
 
         const double step = 0.005;
         var timed = new List<TimedPhone>(rawScalars.Length);
@@ -418,6 +443,6 @@ public sealed class CompatibleDurationStage
 
         rt.Reset();
         var scalars = rt.Execute(_children[8], encoded, flush: true).Values;
-        return Sv2DurationStage.Postprocess(_tree, FrontendTypeId, notes, scalars, phones);
+        return Sv2DurationStage.Postprocess(_tree, FrontendTypeId, notes, scalars, phones, isSv2: false);
     }
 }

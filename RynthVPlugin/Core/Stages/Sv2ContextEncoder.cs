@@ -60,9 +60,6 @@ public static class Sv2ContextEncoder
         {
             if (node.Children.Length != 6)
                 throw new VoiceException("Dense context block requires 6 children.");
-            if (flag)
-                throw new VoiceException("Pre-normalized dense context block is not supported.");
-
             int attention = node.Children[0];
             int linearIn = node.Children[1];
             int linearOut = node.Children[2];
@@ -71,6 +68,22 @@ public static class Sv2ContextEncoder
             int activation = node.Children[5];
 
             var rt = tree.CreateRuntime();
+            if (flag)
+            {
+                var norm1 = rt.Execute(firstNorm, input, flush: true);
+                rt.Reset();
+                var attnPre = rt.Execute(attention, norm1, flush: true);
+                var res1 = Add(input, attnPre);
+                rt.Reset();
+                var norm2 = rt.Execute(secondNorm, res1, flush: true);
+                rt.Reset();
+                var projPre = rt.Execute(linearIn, norm2, flush: true);
+                rt.Reset();
+                var actPre = rt.Execute(activation, projPre, flush: true);
+                rt.Reset();
+                var transPre = rt.Execute(linearOut, actPre, flush: true);
+                return Add(res1, transPre);
+            }
             var attended = rt.Execute(attention, input, flush: true);
             var residual1 = Add(input, attended);
             rt.Reset();
