@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using OpenUtau.Core.Ustx;
 using OpenUtauMobile.Plugin.Abstractions;
+using RynthVPlugin.Core.Voice;
 
 namespace RynthVPlugin.Provider;
 
@@ -36,6 +37,7 @@ public sealed class SvSinger : USinger
     public string PluginDataDirectory { get; }
 
     private readonly List<string> _errors = new();
+    private readonly byte[]? _portraitDataFallback;
 
     public SvSinger(
         string id,
@@ -49,7 +51,9 @@ public sealed class SvSinger : USinger
         string avatarPath,
         string portraitPath,
         string pluginDataDir,
-        string? warningInfo = null)
+        string? warningInfo = null,
+        byte[]? avatarDataFallback = null,
+        byte[]? portraitDataFallback = null)
     {
         Id = id;
         Name = name;
@@ -61,8 +65,11 @@ public sealed class SvSinger : USinger
         VoiceFilePath = voiceFilePath;
         PluginDataDirectory = pluginDataDir;
         Avatar = avatarPath;
-        AvatarData = File.Exists(avatarPath) ? File.ReadAllBytes(avatarPath) : [];
+        AvatarData = !string.IsNullOrEmpty(avatarPath) && File.Exists(avatarPath)
+            ? File.ReadAllBytes(avatarPath)
+            : (avatarDataFallback ?? []);
         Portrait = portraitPath;
+        _portraitDataFallback = portraitDataFallback;
 
         string fmtLabel = voiceFormat switch
         {
@@ -91,9 +98,11 @@ public sealed class SvSinger : USinger
 
     public override byte[] LoadPortrait()
     {
-        return !string.IsNullOrEmpty(Portrait) && File.Exists(Portrait)
-            ? File.ReadAllBytes(Portrait)
-            : null!;
+        if (!string.IsNullOrEmpty(Portrait) && File.Exists(Portrait))
+            return File.ReadAllBytes(Portrait);
+        if (_portraitDataFallback is not null && _portraitDataFallback.Length > 0)
+            return _portraitDataFallback;
+        return null!;
     }
 }
 
@@ -153,14 +162,49 @@ public sealed class SvSingerProvider : ISingerProvider
                     if (!validVoice) continue;
 
                     string avatarRel = dict.GetValueOrDefault("avatar") ?? "";
-                    string avatarAbs = string.IsNullOrEmpty(avatarRel) ? "" : Path.Combine(dir, avatarRel);
-                    string bgAbs = Path.Combine(dir, "background.png");
-                    string portraitAbs = File.Exists(bgAbs) ? bgAbs : avatarAbs;
+                    string avatarAbs = ResolveExistingImage(dir, avatarRel, "profile.png", "avatar.png");
+
+                    string portraitRel = dict.GetValueOrDefault("portrait") ?? "";
+                    string portraitAbs = ResolveExistingImage(dir, portraitRel, "background.png", "portrait.png");
+
+                    byte[]? avatarBytes = null;
+                    byte[]? portraitBytes = null;
+
+                    // Lazily extract embedded PNG avatar & portrait from SV2 `.dnni` archives
+                    // (fixes already-installed SV2 voicebanks without requiring reinstall).
+                    if ((voiceFormat is "sv2" or "sv2-compat") &&
+                        (string.IsNullOrEmpty(avatarAbs) || string.IsNullOrEmpty(portraitAbs)) &&
+                        !File.Exists(Path.Combine(dir, ".artwork-checked")))
+                    {
+                        var extracted = DnniArtworkExtractor.ExtractAndSave(dir, writeCheckedMarker: true);
+                        if (string.IsNullOrEmpty(avatarAbs))
+                        {
+                            if (!string.IsNullOrEmpty(extracted.AvatarPath) && File.Exists(extracted.AvatarPath))
+                                avatarAbs = extracted.AvatarPath;
+                            else
+                                avatarBytes = extracted.AvatarBytes;
+                        }
+                        if (string.IsNullOrEmpty(portraitAbs))
+                        {
+                            if (!string.IsNullOrEmpty(extracted.PortraitPath) && File.Exists(extracted.PortraitPath))
+                                portraitAbs = extracted.PortraitPath;
+                            else
+                                portraitBytes = extracted.PortraitBytes;
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(portraitAbs) && portraitBytes is null)
+                    {
+                        portraitAbs = avatarAbs;
+                        portraitBytes = avatarBytes;
+                    }
 
                     results.Add(new SvSinger(
                         id, name, author, version, lang, voiceFormat, dir, voicePath, avatarAbs, portraitAbs,
                         context.Storage.DataDirectory,
-                        hasOfficialDict ? null : "当前使用内置兜底词典"));
+                        hasOfficialDict ? null : "当前使用内置兜底词典",
+                        avatarBytes,
+                        portraitBytes));
                 }
                 catch (Exception ex)
                 {
@@ -170,6 +214,23 @@ public sealed class SvSingerProvider : ISingerProvider
         }
 
         return ValueTask.FromResult(results.ToImmutable());
+    }
+
+    private static string ResolveExistingImage(string dir, string manifestRel, params string[] defaultNames)
+    {
+        if (!string.IsNullOrEmpty(manifestRel))
+        {
+            string candidate = Path.Combine(dir, manifestRel);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        foreach (string name in defaultNames)
+        {
+            string candidate = Path.Combine(dir, name);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        return "";
     }
 
     public bool CanDelete(USinger singer) => singer is SvSinger;

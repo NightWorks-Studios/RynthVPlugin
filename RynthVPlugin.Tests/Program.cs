@@ -403,4 +403,68 @@ Console.WriteLine("=== Running RynthV Pure C# Full-Port Verification Suite (M1 -
     Console.WriteLine("[PASS][M8] rynthvx v0.3.0 extensions (R3Settings/modes, flexible SV1 f0-configs, SV Flat AES-256-CBC/SVDB/JSON/materialized) verified.");
 }
 
-Console.WriteLine("=== ALL M1-M8 VERIFICATION & REGRESSION TESTS PASSED ===");
+
+// [M9] SV2 embedded DNNI artwork classification & SvSinger fallback tests
+{
+    static byte[] MakePngHeader(uint w, uint h)
+    {
+        byte[] hdr = new byte[DnniArtworkExtractor.PngHeaderBytes];
+        byte[] sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        sig.CopyTo(hdr, 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(8, 4), 13u);
+        hdr[12] = (byte)'I'; hdr[13] = (byte)'H'; hdr[14] = (byte)'D'; hdr[15] = (byte)'R';
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(16, 4), w);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(20, 4), h);
+        return hdr;
+    }
+
+    // Known resource IDs (big-endian)
+    byte[] knownAvatarId = Convert.FromHexString("b8ee1171c55fb5927807ea16c297a90b");
+    byte[] knownPortraitId = Convert.FromHexString("175803adc810aba27ec51bb4df92d5e3");
+    byte[] unknownId = Convert.FromHexString("00112233445566778899aabbccddeeff");
+
+    if (DnniArtworkExtractor.ClassifyResourceId(knownAvatarId) != DnniArtworkRole.Avatar)
+        throw new Exception("Known SV2 avatar resource ID classification failed.");
+    if (DnniArtworkExtractor.ClassifyResourceId(knownPortraitId) != DnniArtworkRole.Portrait)
+        throw new Exception("Known SV2 portrait resource ID classification failed.");
+    if (DnniArtworkExtractor.ClassifyResourceId(unknownId) is not null)
+        throw new Exception("Unknown resource ID should return null.");
+
+    // PNG IHDR aspect-ratio classification
+    if (DnniArtworkExtractor.ClassifyPngHeader(MakePngHeader(512, 512)) != DnniArtworkRole.Avatar)
+        throw new Exception("Square PNG should classify as Avatar.");
+    if (DnniArtworkExtractor.ClassifyPngHeader(MakePngHeader(512, 530)) != DnniArtworkRole.Avatar)
+        throw new Exception("Nearly-square PNG (within 5%) should classify as Avatar.");
+    if (DnniArtworkExtractor.ClassifyPngHeader(MakePngHeader(800, 1600)) != DnniArtworkRole.Portrait)
+        throw new Exception("Tall PNG should classify as Portrait.");
+    if (DnniArtworkExtractor.ClassifyPngHeader(MakePngHeader(1200, 400)) is not null)
+        throw new Exception("Wide banner PNG should not classify as Avatar or Portrait.");
+    if (DnniArtworkExtractor.ClassifyPngHeader(MakePngHeader(0, 512)) is not null)
+        throw new Exception("Zero-dimension PNG should be rejected.");
+    if (DnniArtworkExtractor.ClassifyPngHeader(new byte[33]) is not null)
+        throw new Exception("Invalid PNG header should be rejected.");
+
+    // SvSinger memory-fallback artwork test
+    byte[] fakeAvatar = MakePngHeader(256, 256);
+    byte[] fakePortrait = MakePngHeader(600, 1200);
+    string artTmp = Path.Combine(Path.GetTempPath(), "rynthv_art_test_" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(artTmp);
+    try
+    {
+        var singer = new RynthVPlugin.Provider.SvSinger(
+            "rynthv_test", "TestSV2", "Vendor", "1.0", "japanese", "sv2",
+            artTmp, artTmp, "", "", artTmp,
+            avatarDataFallback: fakeAvatar, portraitDataFallback: fakePortrait);
+        if (!singer.AvatarData.AsSpan().SequenceEqual(fakeAvatar))
+            throw new Exception("SvSinger AvatarData fallback mismatch.");
+        if (!singer.LoadPortrait().AsSpan().SequenceEqual(fakePortrait))
+            throw new Exception("SvSinger LoadPortrait fallback mismatch.");
+    }
+    finally
+    {
+        Directory.Delete(artTmp, true);
+    }
+
+    Console.WriteLine("[PASS][M9] SV2 DNNI artwork ID/PNG classification & SvSinger fallback verified.");
+}
+Console.WriteLine("=== ALL M1-M9 VERIFICATION & REGRESSION TESTS PASSED ===");
