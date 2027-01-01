@@ -167,6 +167,88 @@ public sealed class RynthvWebSettingsSession : IPluginWebSettingsSession
             return;
         }
 
+        // --- SV2 Shared Duration Models API ---
+        if (httpCtx.Request.HttpMethod == "GET" && path == "/api/duration-models")
+        {
+            var items = DurationModelStore.ListModels(_ctx.Storage.DataDirectory);
+            await WriteTextAsync(httpCtx.Response, JsonSerializer.Serialize(new
+            {
+                ok = true,
+                dir = DurationModelStore.GetDirectory(_ctx.Storage.DataDirectory),
+                items
+            }), "application/json; charset=utf-8");
+            return;
+        }
+
+        if (httpCtx.Request.HttpMethod == "POST" && path == "/api/duration-models/import-path")
+        {
+            using var sr = new StreamReader(httpCtx.Request.InputStream, Encoding.UTF8);
+            var payload = JsonSerializer.Deserialize<ImportPathRequest>(await sr.ReadToEndAsync(ct));
+            string localPath = payload?.Path?.Trim().Trim('"') ?? "";
+            if (string.IsNullOrWhiteSpace(localPath))
+                throw new InvalidDataException("请输入有效的 .dnni 文件或目录路径。");
+
+            int added = DurationModelStore.ImportFromPath(_ctx.Storage.DataDirectory, localPath);
+            Sv1EngineCache.InvalidateVoices();
+            await WriteTextAsync(httpCtx.Response, JsonSerializer.Serialize(new { ok = true, message = $"成功导入 {added} 个外置共享时长模型。" }), "application/json; charset=utf-8");
+            return;
+        }
+
+        if (httpCtx.Request.HttpMethod == "POST" && path == "/api/duration-models/upload")
+        {
+            using var ms = new MemoryStream();
+            await httpCtx.Request.InputStream.CopyToAsync(ms, ct);
+            string origName = httpCtx.Request.Headers["X-File-Name"] ?? "duration.dnni";
+            var (_, added) = DurationModelStore.ImportBytes(_ctx.Storage.DataDirectory, ms.ToArray(), origName);
+            Sv1EngineCache.InvalidateVoices();
+            await WriteTextAsync(httpCtx.Response, JsonSerializer.Serialize(new { ok = true, message = added ? "外置时长模型上传并校验成功。" : "该时长模型已存在（自动去重）。" }), "application/json; charset=utf-8");
+            return;
+        }
+
+        if (httpCtx.Request.HttpMethod == "POST" && path == "/api/duration-models/delete")
+        {
+            using var sr = new StreamReader(httpCtx.Request.InputStream, Encoding.UTF8);
+            var req = JsonSerializer.Deserialize<DeleteFileRequest>(await sr.ReadToEndAsync(ct));
+            bool removed = DurationModelStore.DeleteModel(_ctx.Storage.DataDirectory, req?.FileName ?? "");
+            Sv1EngineCache.InvalidateVoices();
+            await WriteTextAsync(httpCtx.Response, JsonSerializer.Serialize(new { ok = true, message = removed ? "已删除该外置时长模型。" : "未找到对应模型。" }), "application/json; charset=utf-8");
+            return;
+        }
+
+        // --- SV Flat Shared Models API ---
+        if (httpCtx.Request.HttpMethod == "POST" && path == "/api/flat-models/import-path")
+        {
+            using var sr = new StreamReader(httpCtx.Request.InputStream, Encoding.UTF8);
+            var payload = JsonSerializer.Deserialize<ImportPathRequest>(await sr.ReadToEndAsync(ct));
+            string localPath = payload?.Path?.Trim().Trim('"') ?? "";
+            if (string.IsNullOrWhiteSpace(localPath))
+                throw new InvalidDataException("请输入有效的 SV Flat models 目录、.dnni/.data 文件或 .zip 路径。");
+
+            int count = await ImportFlatModelsFromPathAsync(localPath, ct);
+            Sv1EngineCache.InvalidateVoices();
+            await WriteTextAsync(httpCtx.Response, JsonSerializer.Serialize(new { ok = true, message = $"成功导入 {count} 个 SV Flat 共享模型/音素文件。" }), "application/json; charset=utf-8");
+            return;
+        }
+
+        if (httpCtx.Request.HttpMethod == "POST" && path == "/api/flat-models/upload")
+        {
+            string origName = Path.GetFileName(httpCtx.Request.Headers["X-File-Name"] ?? "flat-model.dnni");
+            int count = await ImportFlatModelStreamAsync(httpCtx.Request.InputStream, origName, ct);
+            Sv1EngineCache.InvalidateVoices();
+            await WriteTextAsync(httpCtx.Response, JsonSerializer.Serialize(new { ok = true, message = $"成功上传导入 {count} 个 SV Flat 共享模型/音素文件。" }), "application/json; charset=utf-8");
+            return;
+        }
+
+        if (httpCtx.Request.HttpMethod == "POST" && path == "/api/flat-models/delete")
+        {
+            using var sr = new StreamReader(httpCtx.Request.InputStream, Encoding.UTF8);
+            var req = JsonSerializer.Deserialize<DeleteFileRequest>(await sr.ReadToEndAsync(ct));
+            bool removed = DeleteFlatModel(req?.FileName ?? "");
+            Sv1EngineCache.InvalidateVoices();
+            await WriteTextAsync(httpCtx.Response, JsonSerializer.Serialize(new { ok = true, message = removed ? "已删除该 SV Flat 共享文件。" : "未找到对应文件。" }), "application/json; charset=utf-8");
+            return;
+        }
+
         httpCtx.Response.StatusCode = 404;
         httpCtx.Response.Close();
     }
@@ -174,7 +256,117 @@ public sealed class RynthvWebSettingsSession : IPluginWebSettingsSession
     private sealed record ImportPathRequest(string? Path);
     private sealed record ContextUpsertRequest(string? VoiceName, byte ModelVersion, string? Identity);
     private sealed record ContextDeleteRequest(string? VoiceName, byte ModelVersion);
+    private sealed record DeleteFileRequest(string? FileName);
     private sealed record CandidateItem(string Path, string Label, string Kind);
+
+    private List<(string RelPath, long Bytes)> ListFlatSharedModels()
+    {
+        string dir = SvFlatVoicePackage.GetSharedModelsDirectory(_ctx.Storage.DataDirectory);
+        var list = new List<(string, long)>();
+        if (!Directory.Exists(dir)) return list;
+        foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+                     .OrderBy(x => x, StringComparer.Ordinal))
+        {
+            if (f.EndsWith(".dnni", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".data", StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add((Path.GetRelativePath(dir, f).Replace('\\', '/'), new FileInfo(f).Length));
+            }
+        }
+        return list;
+    }
+
+    private async Task<int> ImportFlatModelsFromPathAsync(string localPath, CancellationToken ct)
+    {
+        string destRoot = SvFlatVoicePackage.GetSharedModelsDirectory(_ctx.Storage.DataDirectory);
+        Directory.CreateDirectory(destRoot);
+
+        if (File.Exists(localPath))
+        {
+            if (localPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                using var fs = File.OpenRead(localPath);
+                return await ImportFlatModelStreamAsync(fs, Path.GetFileName(localPath), ct);
+            }
+            if (!localPath.EndsWith(".dnni", StringComparison.OrdinalIgnoreCase) && !localPath.EndsWith(".data", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("仅支持导入 .dnni、.data 或 .zip 文件。");
+            string sub = localPath.EndsWith(".data", StringComparison.OrdinalIgnoreCase) ? "phonesets" : "";
+            string target = string.IsNullOrEmpty(sub) ? Path.Combine(destRoot, Path.GetFileName(localPath)) : Path.Combine(destRoot, sub, Path.GetFileName(localPath));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(localPath, target, overwrite: true);
+            return 1;
+        }
+
+        if (!Directory.Exists(localPath))
+            throw new FileNotFoundException($"找不到路径：{localPath}");
+
+        int count = 0;
+        foreach (string file in Directory.EnumerateFiles(localPath, "*", SearchOption.AllDirectories))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!file.EndsWith(".dnni", StringComparison.OrdinalIgnoreCase) && !file.EndsWith(".data", StringComparison.OrdinalIgnoreCase))
+                continue;
+            string rel = Path.GetRelativePath(localPath, file);
+            string target = Path.Combine(destRoot, rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target, overwrite: true);
+            count++;
+        }
+        if (count == 0)
+            throw new InvalidDataException("指定目录中未找到任何 .dnni 或 .data 文件。");
+        return count;
+    }
+
+    private async Task<int> ImportFlatModelStreamAsync(Stream stream, string origName, CancellationToken ct)
+    {
+        string destRoot = SvFlatVoicePackage.GetSharedModelsDirectory(_ctx.Storage.DataDirectory);
+        Directory.CreateDirectory(destRoot);
+
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms, ct);
+        ms.Position = 0;
+
+        if (origName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            int count = 0;
+            using var zip = new ZipArchive(ms, ZipArchiveMode.Read, leaveOpen: false);
+            foreach (var entry in zip.Entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (string.IsNullOrEmpty(entry.Name)) continue;
+                if (!entry.Name.EndsWith(".dnni", StringComparison.OrdinalIgnoreCase) && !entry.Name.EndsWith(".data", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string rel = entry.FullName.Replace('\\', '/').TrimStart('/');
+                if (rel.Contains("..")) continue;
+                string target = Path.Combine(destRoot, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                entry.ExtractToFile(target, overwrite: true);
+                count++;
+            }
+            if (count == 0)
+                throw new InvalidDataException("压缩包中未找到任何 .dnni 或 .data 文件。");
+            return count;
+        }
+
+        string safeName = Path.GetFileName(origName);
+        if (!safeName.EndsWith(".dnni", StringComparison.OrdinalIgnoreCase) && !safeName.EndsWith(".data", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("仅支持上传 .dnni、.data 或 .zip 文件。");
+        string sub = safeName.EndsWith(".data", StringComparison.OrdinalIgnoreCase) ? "phonesets" : "";
+        string dest = string.IsNullOrEmpty(sub) ? Path.Combine(destRoot, safeName) : Path.Combine(destRoot, sub, safeName);
+        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+        await File.WriteAllBytesAsync(dest, ms.ToArray(), ct);
+        return 1;
+    }
+
+    private bool DeleteFlatModel(string relPath)
+    {
+        string dir = Path.GetFullPath(SvFlatVoicePackage.GetSharedModelsDirectory(_ctx.Storage.DataDirectory));
+        string target = Path.GetFullPath(Path.Combine(dir, relPath));
+        if (!target.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new VoiceException("Invalid flat model path.");
+        if (!File.Exists(target)) return false;
+        File.Delete(target);
+        return true;
+    }
 
     private static List<CandidateItem> ScanLocalCandidates()
     {
@@ -373,6 +565,42 @@ public sealed class RynthvWebSettingsSession : IPluginWebSettingsSession
             }
         }
 
+        var durModels = DurationModelStore.ListModels(_ctx.Storage.DataDirectory);
+        string durDir = DurationModelStore.GetDirectory(_ctx.Storage.DataDirectory);
+        var durRows = new StringBuilder();
+        if (durModels.Count == 0)
+        {
+            durRows.Append("<p style=\"font-size:13px;color:#666\">当前暂无外置共享时长模型。若安装的 SV2 声库缺少内置 duration 模型，可在此导入共享 <code>.dnni</code>。</p>");
+        }
+        else
+        {
+            foreach (var dm in durModels)
+            {
+                string esc = WebUtility.HtmlEncode(dm.FileName);
+                string js = JsonSerializer.Serialize(dm.FileName);
+                string sizeKb = $"{dm.Bytes / 1024.0:F0} KB";
+                durRows.Append($"<div class=\"ctx-row\"><div><strong>{esc}</strong> <span class=\"badge\">{WebUtility.HtmlEncode(dm.Kind)}</span> <span class=\"mono\">{sizeKb}</span></div><button class=\"danger\" onclick='delDur({js})'>删除</button></div>");
+            }
+        }
+
+        var flatModels = ListFlatSharedModels();
+        string flatDir = SvFlatVoicePackage.GetSharedModelsDirectory(_ctx.Storage.DataDirectory);
+        var flatRows = new StringBuilder();
+        if (flatModels.Count == 0)
+        {
+            flatRows.Append("<p style=\"font-size:13px;color:#666\">当前暂无 SV Flat 共享模型。若使用的 SV Flat 声库未自带 <code>models/</code>，请在此导入共享 <code>models</code> 目录或 <code>.dnni</code> / <code>.data</code>。</p>");
+        }
+        else
+        {
+            foreach (var (rel, sz) in flatModels)
+            {
+                string esc = WebUtility.HtmlEncode(rel);
+                string js = JsonSerializer.Serialize(rel);
+                string sizeKb = $"{sz / 1024.0:F0} KB";
+                flatRows.Append($"<div class=\"ctx-row\"><div><span class=\"mono\">{esc}</span> ({sizeKb})</div><button class=\"danger\" onclick='delFlat({js})'>删除</button></div>");
+            }
+        }
+
         return $$"""
         <!doctype html>
         <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -391,14 +619,14 @@ public sealed class RynthvWebSettingsSession : IPluginWebSettingsSession
           .mono{font-family:monospace;font-size:12px;word-break:break-all;background:#f1f3f4;padding:4px 6px;border-radius:4px}
           .badge{display:inline-block;background:#e3f2fd;color:#1565c0;padding:1px 6px;border-radius:4px;font-size:12px}
           .ctx-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid #eee}
-          #msg,#ctxMsg{font-size:13px;margin-top:6px;color:#1b5e20}
+          #msg,#ctxMsg,#durMsg,#flatMsg{font-size:13px;margin-top:6px;color:#1b5e20}
         </style>
         </head><body>
-        <h2>RynthV (SynthV SV1 &amp; SV2) 设置</h2>
+        <h2>RynthV v0.3.0 (SV1 / SV2 / SV2 2.3.1 / SV Flat) 设置</h2>
         <div class="card">
           <h3>词典状态</h3>
           <p id="dictStatus"><strong>{{WebUtility.HtmlEncode(status)}}</strong></p>
-          <p style="font-size:13px;color:#555">纯 C# 本地推理已启用（支持 SV1 <code>.svpk</code> 及 SV2 <code>.dnni</code> / <code>.zip</code> 声库）。导入 <code>clf-data</code>（可选含 <code>clf-data2</code>）可获得完整多语言词典。</p>
+          <p style="font-size:13px;color:#555">纯 C# 本地推理已启用（支持 SV1 <code>.svpk</code>、SV Flat <code>.sfpk</code>/<code>.nofs</code> 及 SV2 / SV2 2.3.1 <code>.dnni</code>/<code>.zip</code> 声库）。导入 <code>clf-data</code>（可选含 <code>clf-data2</code>）可获得完整多语言词典。</p>
           <div id="msg"></div>
         </div>
 
@@ -424,6 +652,30 @@ public sealed class RynthvWebSettingsSession : IPluginWebSettingsSession
           <input type="text" id="mIdentity" placeholder="identity（十进制或 0x 十六进制，留空默认为 0）">
           <button onclick="saveManualCtx()">保存单条配置</button>
           <div class="mono" style="margin-top:8px">保存位置：{{WebUtility.HtmlEncode(ctxPath)}}</div>
+        </div>
+
+        <div class="card">
+          <h3>SV2 外置共享时长模型 (Duration .dnni，可选)</h3>
+          <div class="tip">针对不自带 duration 模型的 SV2 / SV2 2.3.1 声库，插件会自动从此目录匹配兼容的外置共享时长模型（支持自动去重与音素表兼容性校验）。</div>
+          {{durRows}}
+          <div id="durMsg"></div>
+          <input type="text" id="durPath" placeholder="/storage/emulated/0/Download/duration-models 或单个 .dnni 路径">
+          <button class="secondary" onclick="importDurPath()">按路径导入时长模型 / 目录</button>
+          <input type="file" id="durFile" accept=".dnni">
+          <button onclick="uploadDurFile()">上传外置时长模型 (.dnni)</button>
+          <div class="mono" style="margin-top:8px">保存位置：{{WebUtility.HtmlEncode(durDir)}}</div>
+        </div>
+
+        <div class="card">
+          <h3>SV Flat (R2 AI Flat) 共享模型与音素集 (可选)</h3>
+          <div class="tip">安装 <code>.sfpk</code> / SV Flat 声库时，若声库内未捆绑基础模型，可在此导入共享 <code>models/</code> 文件夹、<code>.dnni</code> 模型、<code>phonesets/*.data</code> 或打包的 <code>.zip</code>。</div>
+          {{flatRows}}
+          <div id="flatMsg"></div>
+          <input type="text" id="flatPath" placeholder="/storage/emulated/0/Download/svflat-models">
+          <button class="secondary" onclick="importFlatPath()">按路径导入 SV Flat 模型 / 目录</button>
+          <input type="file" id="flatFile" accept=".dnni,.data,.zip">
+          <button onclick="uploadFlatFile()">上传 SV Flat 模型 (.dnni / .data / .zip)</button>
+          <div class="mono" style="margin-top:8px">保存位置：{{WebUtility.HtmlEncode(flatDir)}}</div>
         </div>
 
         <div class="card">
@@ -551,6 +803,76 @@ public sealed class RynthvWebSettingsSession : IPluginWebSettingsSession
             showCtxMsg(j.message || '已删除', !r.ok);
             if(r.ok) setTimeout(() => location.reload(), 500);
           } catch(e) { showCtxMsg('删除失败：' + e, true); }
+        }
+        function showDurMsg(text, isErr){
+          const el = document.getElementById('durMsg');
+          el.style.color = isErr ? '#c62828' : '#1b5e20';
+          el.textContent = text;
+        }
+        function showFlatMsg(text, isErr){
+          const el = document.getElementById('flatMsg');
+          el.style.color = isErr ? '#c62828' : '#1b5e20';
+          el.textContent = text;
+        }
+        async function importDurPath(){
+          const p = document.getElementById('durPath').value.trim();
+          if(!p){ showDurMsg('请先输入路径', true); return; }
+          showDurMsg('正在校验并导入时长模型…', false);
+          try {
+            const r = await fetch('/api/duration-models/import-path', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({Path:p})});
+            const j = await r.json();
+            showDurMsg(j.message || (r.ok ? '导入成功' : '导入失败'), !r.ok);
+            if(r.ok) setTimeout(() => location.reload(), 700);
+          } catch(e) { showDurMsg('导入失败：' + e, true); }
+        }
+        async function uploadDurFile(){
+          const f = document.getElementById('durFile').files[0];
+          if(!f){ showDurMsg('请先选择 .dnni 文件', true); return; }
+          showDurMsg('正在上传并校验…', false);
+          try {
+            const r = await fetch('/api/duration-models/upload', {method:'POST', headers:{'X-File-Name': encodeURIComponent(f.name)}, body:f});
+            const j = await r.json();
+            showDurMsg(j.message || (r.ok ? '上传成功' : '上传失败'), !r.ok);
+            if(r.ok) setTimeout(() => location.reload(), 700);
+          } catch(e) { showDurMsg('上传失败：' + e, true); }
+        }
+        async function delDur(fileName){
+          try {
+            const r = await fetch('/api/duration-models/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({FileName:fileName})});
+            const j = await r.json();
+            showDurMsg(j.message || '已删除', !r.ok);
+            if(r.ok) setTimeout(() => location.reload(), 500);
+          } catch(e) { showDurMsg('删除失败：' + e, true); }
+        }
+        async function importFlatPath(){
+          const p = document.getElementById('flatPath').value.trim();
+          if(!p){ showFlatMsg('请先输入路径', true); return; }
+          showFlatMsg('正在导入 SV Flat 模型…', false);
+          try {
+            const r = await fetch('/api/flat-models/import-path', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({Path:p})});
+            const j = await r.json();
+            showFlatMsg(j.message || (r.ok ? '导入成功' : '导入失败'), !r.ok);
+            if(r.ok) setTimeout(() => location.reload(), 700);
+          } catch(e) { showFlatMsg('导入失败：' + e, true); }
+        }
+        async function uploadFlatFile(){
+          const f = document.getElementById('flatFile').files[0];
+          if(!f){ showFlatMsg('请先选择文件', true); return; }
+          showFlatMsg('正在上传…', false);
+          try {
+            const r = await fetch('/api/flat-models/upload', {method:'POST', headers:{'X-File-Name': f.name}, body:f});
+            const j = await r.json();
+            showFlatMsg(j.message || (r.ok ? '上传成功' : '上传失败'), !r.ok);
+            if(r.ok) setTimeout(() => location.reload(), 700);
+          } catch(e) { showFlatMsg('上传失败：' + e, true); }
+        }
+        async function delFlat(fileName){
+          try {
+            const r = await fetch('/api/flat-models/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({FileName:fileName})});
+            const j = await r.json();
+            showFlatMsg(j.message || '已删除', !r.ok);
+            if(r.ok) setTimeout(() => location.reload(), 500);
+          } catch(e) { showFlatMsg('删除失败：' + e, true); }
         }
         </script></body></html>
         """;

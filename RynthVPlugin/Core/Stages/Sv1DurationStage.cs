@@ -53,9 +53,11 @@ public sealed class Sv1DurationStage
         ?? throw new VoiceException("Duration model missing unified multiphone set.");
     public IReadOnlyList<PhoneSet> LanguagePhoneSets => _tree.LanguagePhoneSets;
 
-    public Sv1DurationStage(EmbeddedModel model)
+    public Sv1DurationStage(EmbeddedModel model) : this(PreparedTree.Prepare(model)) { }
+
+    public Sv1DurationStage(PreparedTree tree)
     {
-        _tree = PreparedTree.Prepare(model);
+        _tree = tree;
         var root = _tree.RawNodes[_tree.Root];
         if (!root.TypeId.SequenceEqual(Sv1StageTypes.Duration) || root.Children.Length < 6 || root.Payload.Length < 8)
             throw new VoiceException("Invalid SV1 Duration model root.");

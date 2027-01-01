@@ -266,7 +266,7 @@ public sealed class DnniVoicePackage
     public required RynthVPlugin.Core.Inference.PreparedTree TimbreTree { get; init; }
     public required RynthVPlugin.Core.Inference.PreparedTree VocoderTree { get; init; }
 
-    public static DnniVoicePackage Load(string directory)
+    public static DnniVoicePackage Load(string directory, string? pluginDataDir = null)
     {
         var dnniFiles = Directory.EnumerateFiles(directory, "*.dnni", SearchOption.AllDirectories)
             .OrderBy(p => p, StringComparer.Ordinal)
@@ -276,10 +276,20 @@ public sealed class DnniVoicePackage
 
         VoiceConfiguration? config = null;
         var models = new Dictionary<string, RynthVPlugin.Core.Inference.PreparedTree>(StringComparer.Ordinal);
+        Exception? fileFailure = null;
 
         foreach (string path in dnniFiles)
         {
-            var archive = DnniArchive.Load(path);
+            DnniArchive archive;
+            try
+            {
+                archive = DnniArchive.Load(path);
+            }
+            catch (Exception ex)
+            {
+                fileFailure = ex;
+                continue;
+            }
 
             if (archive.FindIndex(DnniFormatV3.ConfigurationId) is int cfgIdx)
             {
@@ -298,7 +308,7 @@ public sealed class DnniVoicePackage
                 {
                     string? embRole = id128 == EmbeddedF0Id ? "f0" : (id128 == EmbeddedTimbreId ? "timbre" : null);
                     if (embRole is null)
-                        throw new VoiceException("Unidentified embedded voice model resource in .dnni.");
+                        continue;
                     var emb = EmbeddedModel.Parse(archive.Read(i));
                     models[embRole] = RynthVPlugin.Core.Inference.PreparedTree.Prepare(emb);
                     continue;
@@ -318,13 +328,29 @@ public sealed class DnniVoicePackage
             }
         }
 
+        bool completeCore = models.ContainsKey("f0") && models.ContainsKey("timbre") && models.ContainsKey("vocoder");
+        if (fileFailure is not null && (config is null || !completeCore))
+            throw fileFailure;
+
         if (config is null)
             throw new VoiceException("SV2 voice directory is missing the voice configuration resource.");
+
+        // If local duration model is missing, attempt automatic resolution from shared external duration pool
+        if (!models.ContainsKey("duration") && models.TryGetValue("f0", out var f0Tree) && !string.IsNullOrEmpty(pluginDataDir))
+        {
+            var sharedDur = DurationModelStore.FindCompatible(pluginDataDir, config.Family, f0Tree);
+            if (sharedDur is not null)
+                models["duration"] = sharedDur;
+        }
 
         foreach (string req in new[] { "duration", "f0", "timbre", "vocoder" })
         {
             if (!models.ContainsKey(req))
+            {
+                if (req == "duration")
+                    throw new VoiceException("SV2 声库缺少时长模型（duration），且未在插件设置中导入兼容的外置共享时长模型（.dnni）。");
                 throw new VoiceException($"SV2 voice is missing required local model: {req}.");
+            }
         }
 
         return new DnniVoicePackage

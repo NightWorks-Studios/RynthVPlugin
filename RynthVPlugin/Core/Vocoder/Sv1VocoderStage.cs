@@ -70,30 +70,85 @@ public sealed class Sv1VocoderStage
         var root = _tree.RawNodes[_tree.Root];
         bool isSv1 = root.TypeId.SequenceEqual(Sv1StageTypes.Vocoder);
         bool isSv2 = root.TypeId.SequenceEqual(VocoderV2RootType);
-        if ((!isSv1 && !isSv2) || root.Payload.Length != 18)
-            throw new VoiceException("Invalid SV1 Vocoder root (expected 18-byte payload).");
+        if ((!isSv1 && !isSv2) || (root.Payload.Length != 18 && root.Payload.Length != 19))
+            throw new VoiceException("Invalid Vocoder root (expected 18-byte or 19-byte payload).");
 
         uint bands = BinaryPrimitives.ReadUInt32LittleEndian(root.Payload[..4]);
-        if (bands != Subbands)
-            throw new VoiceException($"Unsupported vocoder bands {bands} (expected 8).");
         _excitationLogGain = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(root.Payload.Slice(4, 4)));
         _noiseLogGain = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(root.Payload.Slice(8, 4)));
         _useInputProjection = (root.Payload[12] & 1) != 0;
         _gatePostfilterNoise = (root.Payload[13] & 1) != 0;
         _trailingScalar = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(root.Payload.Slice(14, 4)));
+        bool hasFastPostfilter = root.Payload.Length == 19 && (root.Payload[18] & 1) != 0;
+
+        // Compact SV2 2.3.1 / R3 Vocoder layout (11 children, 18-byte payload, exact port of vocoder/compact.rs)
+        bool isCompact = isSv2 && root.Children.Length == 11 && root.Payload.Length == 18;
+        if (isCompact)
+        {
+            if (bands != 72 || root.Payload[12] != 0 || root.Payload[13] > 1)
+                throw new VoiceException("Unsupported compact vocoder configuration.");
+
+            var condNode = _tree.RawNodes[root.Children[0]];
+            if (condNode.Payload.Length != 52 || condNode.Children.Length != 1)
+                throw new VoiceException("Invalid compact vocoder signal geometry.");
+
+            uint ch = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(0, 4));
+            uint rate = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(4, 4));
+            uint hop = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(8, 4));
+            uint cepstrum = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(12, 4));
+            uint fft = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(16, 4));
+            uint win = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(20, 4));
+            uint pad = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(24, 4));
+            uint center = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(28, 4));
+            uint ramp = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(32, 4));
+            uint cBands = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(36, 4));
+            uint taps = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(40, 4));
+            uint subhop = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(44, 4));
+            uint flags = BinaryPrimitives.ReadUInt32LittleEndian(condNode.Payload.Slice(48, 4));
+
+            if (ch != 72 || rate != SampleRate || hop != HopSamples || cepstrum != 512 || fft != FftSize
+                || win != WindowSamples || pad != (FftSize - WindowSamples) / 2 || center != FftSize / 2
+                || ramp != 16 || cBands != Subbands || taps != Taps || subhop != HopSamples / Subbands || flags != 0)
+                throw new VoiceException("Unsupported compact vocoder signal geometry.");
+
+            if (_tree.Modules[condNode.Children[0]] is not RangeNormalizerModule cNormMod)
+                throw new VoiceException("Compact vocoder conditions node missing 72-channel RangeNormalizer.");
+
+            _useInputProjection = true;
+            _gatePostfilterNoise = true;
+            _condNorm = cNormMod.Layer;
+            _inputProjNode = root.Children[1];
+            _positional = PositionalGru.Prepare(_tree, root.Children[2], compact: true);
+            _condNetworkNode = root.Children[3];
+            _spectralHeads = SpectralHeads.Prepare(_tree, root.Children[4]);
+            _gainNetworkNode = root.Children[5];
+            if (_tree.Modules[root.Children[6]] is not TensorModule { Tensor: TensorStorage.FloatVector cCoeffVec } || cCoeffVec.Values.Length == 0)
+                throw new VoiceException("Compact vocoder coefficients child is not a valid FloatVector.");
+            _gainFactors = cCoeffVec.Values;
+            _postfilterNetNode = root.Children[7];
+            _postfilterProjNode = root.Children[8];
+            _analysisBank = PrepareFilterbank(_tree, root.Children[9], AnalysisBankTypeId);
+            _synthesisBank = PrepareFilterbank(_tree, root.Children[10], SynthesisBankTypeId);
+            return;
+        }
+
+        if (bands != Subbands)
+            throw new VoiceException($"Unsupported vocoder bands {bands} (expected 8).");
+        if (hasFastPostfilter && !isSv2)
+            throw new VoiceException("Fast postfilter requires the SV2 vocoder root.");
 
         // Exact child layout from vocoder/configuration.rs:
         // [0] conditions, [1?] input_projection, [base] conditioned_network, [base+1] spectral_heads,
         // [base+2] coefficients, [base+3] gain_network, [base+4..6] harmonic/noise/third filters,
         // [base+7] synthesis_filterbank, [base+8] analysis_filterbank,
-        // [base+9] postfilter_network, [base+10] postfilter_projection
+        // [base+9] postfilter_network, [base+10] postfilter_projection, [base+11?] fast_postfilter, [required?] positional_gru
         int baseIdx = 1 + (_useInputProjection ? 1 : 0);
-        int required = baseIdx + 11;
+        int required = baseIdx + 11 + (hasFastPostfilter ? 1 : 0);
         if (root.Children.Length < required)
             throw new VoiceException($"Vocoder root has {root.Children.Length} children (expected at least {required}).");
 
-        var condNode = _tree.RawNodes[root.Children[0]];
-        if (condNode.Children.Length < 1 || _tree.Modules[condNode.Children[0]] is not RangeNormalizerModule normMod)
+        var stdCondNode = _tree.RawNodes[root.Children[0]];
+        if (stdCondNode.Children.Length < 1 || _tree.Modules[stdCondNode.Children[0]] is not RangeNormalizerModule normMod)
             throw new VoiceException("Vocoder conditions node missing 72-channel RangeNormalizer.");
         _condNorm = normMod.Layer;
 
@@ -110,9 +165,9 @@ public sealed class Sv1VocoderStage
         _analysisBank = PrepareFilterbank(_tree, root.Children[baseIdx + 8], AnalysisBankTypeId);
         _postfilterNetNode = root.Children[baseIdx + 9];
         _postfilterProjNode = root.Children[baseIdx + 10];
-        if (root.Children.Length >= baseIdx + 12)
+        if (isSv2 && root.Children.Length > required)
         {
-            _positional = PositionalGru.Prepare(_tree, root.Children[baseIdx + 11]);
+            _positional = PositionalGru.Prepare(_tree, root.Children[required], compact: false);
         }
     }
 
@@ -663,13 +718,13 @@ public sealed class Sv1VocoderStage
 
         private readonly AffineLayer _projection;
         private readonly int _retainedChannels;
-        private readonly ushort _phaseDivisor;
+        private readonly uint _phaseDivisor;
         private readonly float[] _frequencies;
         private readonly GruLayer _gru;
 
         public int OutputChannels => _gru.HiddenChannels;
 
-        private PositionalGru(AffineLayer projection, int retainedChannels, ushort phaseDivisor, float[] frequencies, GruLayer gru)
+        private PositionalGru(AffineLayer projection, int retainedChannels, uint phaseDivisor, float[] frequencies, GruLayer gru)
         {
             _projection = projection;
             _retainedChannels = retainedChannels;
@@ -678,23 +733,32 @@ public sealed class Sv1VocoderStage
             _gru = gru;
         }
 
-        public static PositionalGru Prepare(PreparedTree tree, int index)
+        public static PositionalGru Prepare(PreparedTree tree, int index, bool compact = false)
         {
             var node = tree.RawNodes[index];
             if (!node.TypeId.SequenceEqual(PositionalGruTypeId) || node.Children.Length != 3)
                 throw new VoiceException("Vocoder positional GRU requires 3-child PositionalGru node.");
             if (node.Payload.Length != 12
-                || BinaryPrimitives.ReadUInt32LittleEndian(node.Payload.Slice(4, 4)) != 0
-                || BinaryPrimitives.ReadUInt32LittleEndian(node.Payload.Slice(8, 4)) != InputChannels)
+                || (!compact && (BinaryPrimitives.ReadUInt32LittleEndian(node.Payload.Slice(4, 4)) != 0
+                                 || BinaryPrimitives.ReadUInt32LittleEndian(node.Payload.Slice(8, 4)) != InputChannels)))
                 throw new VoiceException("Unsupported vocoder positional condition configuration.");
 
-            int retained = BinaryPrimitives.ReadUInt16LittleEndian(node.Payload[..2]);
-            ushort phaseDiv = BinaryPrimitives.ReadUInt16LittleEndian(node.Payload.Slice(2, 2));
-            if (retained == 0 || phaseDiv == 0)
+            int declaredChannels = BinaryPrimitives.ReadUInt16LittleEndian(node.Payload[..2]);
+            ushort packedWidth = BinaryPrimitives.ReadUInt16LittleEndian(node.Payload.Slice(2, 2));
+            uint phaseDiv = compact
+                ? BinaryPrimitives.ReadUInt32LittleEndian(node.Payload.Slice(4, 4))
+                : packedWidth;
+            if (declaredChannels == 0 || phaseDiv == 0)
                 throw new VoiceException("Vocoder positional dimensions and phase divisor must be positive.");
 
             if (tree.Modules[node.Children[0]] is not TensorModule { Tensor: TensorStorage.FloatVector freqVec } || freqVec.Values.Length == 0)
                 throw new VoiceException("Vocoder positional frequencies must be a non-empty FloatVector.");
+
+            int retained = compact
+                ? declaredChannels - freqVec.Values.Length * 2
+                : declaredChannels;
+            if (retained <= 0)
+                throw new VoiceException("Invalid compact vocoder feature dimensions.");
 
             var projNode = tree.RawNodes[node.Children[1]];
             if (!projNode.TypeId.SequenceEqual(ProjectionTypeId) || projNode.Children.Length != 2 || projNode.Payload.Length != 0)
@@ -709,7 +773,9 @@ public sealed class Sv1VocoderStage
             if (tree.Modules[node.Children[2]] is not GruModule gruMod)
                 throw new VoiceException("Vocoder positional child 2 must be a GruModule.");
             int expectedFeatures = retained + freqVec.Values.Length * 2;
-            if (gruMod.Layer.InputChannels != expectedFeatures)
+            if (gruMod.Layer.InputChannels != expectedFeatures
+                || (compact && (gruMod.Layer.HiddenChannels != packedWidth
+                                || freqVec.Values.Length != BinaryPrimitives.ReadUInt32LittleEndian(node.Payload.Slice(8, 4)))))
                 throw new VoiceException($"Vocoder positional GRU expects {gruMod.Layer.InputChannels} features (got {expectedFeatures}).");
 
             return new PositionalGru(projection, retained, phaseDiv, freqVec.Values, gruMod.Layer);

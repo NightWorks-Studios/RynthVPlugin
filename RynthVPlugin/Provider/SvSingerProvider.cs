@@ -68,6 +68,7 @@ public sealed class SvSinger : USinger
         {
             "sv2" => "SV2",
             "sv2-compat" => "SV2-Compat",
+            "sv-flat" => "SV Flat",
             _ => "SV1"
         };
         OtherInfo = warningInfo is not null
@@ -75,7 +76,10 @@ public sealed class SvSinger : USinger
             : $"SynthV {fmtLabel} / RynthV ({language})";
 
         found = File.Exists(voiceFilePath) ||
-                (Directory.Exists(voiceFilePath) && Directory.EnumerateFiles(voiceFilePath, "*.dnni", SearchOption.AllDirectories).Any());
+                (Directory.Exists(voiceFilePath) && (
+                    Directory.EnumerateFiles(voiceFilePath, "*.dnni", SearchOption.AllDirectories).Any() ||
+                    Directory.EnumerateFiles(voiceFilePath, "*.nofs", SearchOption.AllDirectories).Any() ||
+                    File.Exists(Path.Combine(voiceFilePath, "manifest.json"))));
         loaded = found;
     }
 
@@ -142,7 +146,10 @@ public sealed class SvSingerProvider : ISingerProvider
                     string voicePath = voiceRel is "." or "" ? dir : Path.Combine(dir, voiceRel);
 
                     bool validVoice = File.Exists(voicePath) ||
-                                      (Directory.Exists(voicePath) && Directory.EnumerateFiles(voicePath, "*.dnni", SearchOption.AllDirectories).Any());
+                                      (Directory.Exists(voicePath) && (
+                                          Directory.EnumerateFiles(voicePath, "*.dnni", SearchOption.AllDirectories).Any() ||
+                                          Directory.EnumerateFiles(voicePath, "*.nofs", SearchOption.AllDirectories).Any() ||
+                                          File.Exists(Path.Combine(voicePath, "manifest.json"))));
                     if (!validVoice) continue;
 
                     string avatarRel = dict.GetValueOrDefault("avatar") ?? "";

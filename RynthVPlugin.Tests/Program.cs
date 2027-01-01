@@ -255,7 +255,7 @@ Console.WriteLine("=== Running RynthV Pure C# Full-Port Verification Suite (M1 -
         throw new Exception("ParseDnni v1 failed.");
 
     string svpkPath = Environment.GetEnvironmentVariable("RYNTHV_TEST_SVPK") ?? "";
-    if (!string.IsNullOrEmpty(svpkPath) && File.Exists(svpkPath))
+    if (File.Exists(svpkPath))
     {
         string tmpDir = Path.Combine(Path.GetTempPath(), "rynthv_sv1_reg_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tmpDir);
@@ -302,4 +302,105 @@ Console.WriteLine("=== Running RynthV Pure C# Full-Port Verification Suite (M1 -
     }
 }
 
-Console.WriteLine("=== ALL M1-M7 VERIFICATION & REGRESSION TESTS PASSED ===");
+
+// [M8] rynthvx v0.3.0 extensions: R3Settings, SV2 2.3.1 vocal modes, flexible SV1 f0model-configs,
+//      SV Flat AES-256-CBC crypto, SVDB/JSON profile parsing, Materialized Flat manifest & installer .sfpk
+{
+    var installer = new RynthVPlugin.Installation.SvpkPackageInstaller();
+    if (!installer.Descriptor.Extensions.Contains(".sfpk"))
+        throw new Exception("Installer must support .sfpk for SV Flat packages!");
+
+    // 1. R3Settings published SV2 2.3.1 field IDs vs readable names + EQ validation + extended style_config
+    var r3Fields = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["38f1bc18195766833479e8fbc9bf0d6e0"] = "0,0,9000,0,12000,-2,15000,0",
+        ["3aecf803c2e42a5a00148b91199754fc3"] = "0,0,11000,-3",
+        ["14574a466aa32b392571bb33d877f891d"] = "0.4",
+        ["f0_temperature"] = "1.0",
+    };
+    var r3 = R3Settings.Parse(r3Fields);
+    if (MathF.Abs((r3.F0Temperature ?? -1f) - 0.4f) > 1e-6f)
+        throw new Exception("R3Settings published field ID must take precedence over readable name.");
+    if (r3.VocoderEqHarmonic is null || r3.VocoderEqHarmonic[5] != -2.0f)
+        throw new Exception("R3Settings vocoder_eq_harmonic parse mismatch.");
+    if (r3.VocoderEqResidualVoiced is null || r3.VocoderEqResidualVoiced[3] != -3.0f)
+        throw new Exception("R3Settings vocoder_eq_residual_voiced parse mismatch.");
+
+    var cfgR3 = VoiceConfiguration.ParseDnni(System.Text.Encoding.UTF8.GetBytes(
+        "name R3 Voice\nversion 231\nvendor Dreamtonics\ndefault_language japanese\nsupported_languages japanese english\n" +
+        "style_config Power:name=Strong:scale_f0=1.2:gain=-1.5,Soft\nmodel-version 2\n14574a466aa32b392571bb33d877f891d 0.6\n"));
+    if (cfgR3.Styles.Count != 2 || cfgR3.Styles[0] != "Strong" || cfgR3.Styles[1] != "Soft")
+        throw new Exception("R3 extended style_config parsing failed.");
+    if (!cfgR3.R3.Modes.TryGetValue("Power", out var mode) || MathF.Abs(mode.ScaleF0 - 1.2f) > 1e-5f || MathF.Abs(mode.Gain - (-1.5f)) > 1e-5f)
+        throw new Exception("R3 vocal mode overrides missing.");
+
+    // 2. Flexible SV1 f0model-configs
+    var sv1Cfg = Sv1F0ModelConfig.Parse("0.75 _ 0.65 -0.1 1.2 40 84 0.99");
+    if (MathF.Abs(sv1Cfg.Temperature - 0.75f) > 1e-5f || sv1Cfg.MinMidi != 40 || sv1Cfg.MaxMidi != 84)
+        throw new Exception("Sv1F0ModelConfig flexible parse failed.");
+
+    // 3. SV Flat AES-256-CBC padding boundary round-trip (0..257 bytes)
+    byte[] testKey = Enumerable.Repeat((byte)0x42, 32).ToArray();
+    byte[] testIv = Enumerable.Repeat((byte)0x24, 16).ToArray();
+    for (int len = 0; len <= 257; len++)
+    {
+        byte[] plain = new byte[len];
+        for (int i = 0; i < len; i++) plain[i] = (byte)((i * 17) & 0xff);
+        byte[] cipher = SvFlatVoicePackage.EncryptAes256CbcForTest(testIv, plain, testKey);
+        byte[] decoded = SvFlatVoicePackage.DecryptAes256Cbc(testIv, cipher, testKey);
+        if (!decoded.AsSpan().SequenceEqual(plain))
+            throw new Exception($"SV Flat AES-256-CBC round-trip failed at len={len}.");
+    }
+
+    // 4. Encrypted SVDB .nofs profile + plaintext JSON .nofs profile + bundled model resolution + materialized manifest
+    string flatTmp = Path.Combine(Path.GetTempPath(), "rynthv_flat_test_" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(flatTmp);
+    try
+    {
+        // Encrypted SVDB .nofs
+        string encNofs = Path.Combine(flatTmp, "voice.101.nofs");
+        byte[] jsonBytes = System.Text.Encoding.UTF8.GetBytes("""{"name":"Flat Synth","version":"101","vendor":"Fixture","language":"JP","support_languages":["en","Spanish"],"acoustic":"6bae06a21740d43239846856bac18a45"}""");
+        byte[] ct = SvFlatVoicePackage.EncryptAes256CbcForTest(testIv, jsonBytes);
+        byte[] archive = new byte[192 + 4 + 16 + ct.Length + 4];
+        System.Text.Encoding.ASCII.GetBytes("SVDB").CopyTo(archive, 192);
+        testIv.CopyTo(archive, 196);
+        ct.CopyTo(archive, 212);
+        File.WriteAllBytes(encNofs, archive);
+
+        if (!SvFlatVoicePackage.IsFlatProfile(encNofs))
+            throw new Exception("IsFlatProfile failed to detect SVDB profile.");
+        var prof = SvFlatVoicePackage.OpenProfile(encNofs);
+        if (prof.Configuration.Name != "Flat Synth" || prof.Configuration.DefaultLanguage != "japanese"
+            || !prof.Configuration.SupportedLanguages.Contains("english") || !prof.Configuration.SupportedLanguages.Contains("spanish"))
+            throw new Exception("SVDB Flat profile metadata mismatch.");
+
+        // Bundled models/ resolution
+        string modelsDir = Path.Combine(flatTmp, "models");
+        Directory.CreateDirectory(modelsDir);
+        string dummyDnni = Path.Combine(modelsDir, "6bae06a21740d43239846856bac18a45.dnni");
+        File.WriteAllBytes(dummyDnni, [1, 2, 3, 4]);
+        string resolved = prof.ResolveModelPath("timbre", null);
+        if (!string.Equals(Path.GetFullPath(resolved), Path.GetFullPath(dummyDnni), StringComparison.Ordinal))
+            throw new Exception("Flat bundled model resolution mismatch.");
+        prof.Json.Dispose();
+
+        // Materialized Flat manifest.json detection
+        string matDir = Path.Combine(flatTmp, "mat");
+        Directory.CreateDirectory(matDir);
+        string matManifest = Path.Combine(matDir, "manifest.json");
+        File.WriteAllText(matManifest, """{"format":"svflat-original-materialized-dds-v1","family":"Sv1","engineProfile":"native-flat-1.3.4","name":"MatVoice","voiceVersion":"100","language":"zh","f0Enhancement":1.0,"models":[{"role":"duration","file":"duration.dnni","bytes":28},{"role":"f0","file":"f0.dnni","bytes":28},{"role":"timbre","file":"timbre.dnni","bytes":28},{"role":"vocoder","file":"vocoder.dnni","bytes":28}]}""");
+        if (!SvFlatVoicePackage.IsMaterializedFlat(matDir))
+            throw new Exception("IsMaterializedFlat failed.");
+        var matCfg = SvFlatVoicePackage.TryReadConfiguration(matDir);
+        if (matCfg is null || matCfg.Name != "MatVoice" || matCfg.DefaultLanguage != "mandarin")
+            throw new Exception("Materialized Flat metadata parse failed.");
+    }
+    finally
+    {
+        Directory.Delete(flatTmp, true);
+    }
+
+    Console.WriteLine("[PASS][M8] rynthvx v0.3.0 extensions (R3Settings/modes, flexible SV1 f0-configs, SV Flat AES-256-CBC/SVDB/JSON/materialized) verified.");
+}
+
+Console.WriteLine("=== ALL M1-M8 VERIFICATION & REGRESSION TESTS PASSED ===");

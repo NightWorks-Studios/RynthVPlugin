@@ -4,13 +4,15 @@ using System.Text;
 namespace RynthVPlugin.Core.Voice;
 
 /// <summary>
-/// Parsed voice metadata configuration (exact port of voice/config.rs).
+/// Parsed voice metadata configuration (exact port of voice/config.rs + r3_config.rs).
 /// </summary>
 public sealed class VoiceConfiguration
 {
     public required VoiceFamily Family { get; init; }
     public required byte ModelVersion { get; init; }
     public float? F0Enhancement { get; init; }
+    public Sv1F0ModelConfig Sv1F0Config { get; init; } = new();
+    public R3Settings R3 { get; init; } = new();
     public required string Name { get; init; }
     public required string Version { get; init; }
     public required string Vendor { get; init; }
@@ -37,11 +39,11 @@ public sealed class VoiceConfiguration
         while ((line = reader.ReadLine()) is not null)
         {
             int space = line.IndexOf(' ');
-            if (space <= 0 || space >= line.Length - 1)
+            if (space <= 0)
                 throw new VoiceException("Unsupported voice configuration line grammar.");
             string key = line[..space];
-            string value = line[(space + 1)..];
-            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(value))
+            string value = space + 1 < line.Length ? line[(space + 1)..] : string.Empty;
+            if (string.IsNullOrEmpty(key) || (string.IsNullOrEmpty(value) && key != "style_config"))
                 throw new VoiceException("Unsupported voice configuration line grammar.");
             if (!fields.TryAdd(key, value))
                 throw new VoiceException($"Duplicate voice configuration field '{key}' is unsupported.");
@@ -69,20 +71,33 @@ public sealed class VoiceConfiguration
         var supportedLangs = Take("supported_languages")
             .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
             .ToList();
-        var styles = Take("style_config")
-            .Split(',')
-            .ToList();
+
+        List<string> styles;
+        if (fields.Remove("style_config", out var styleRaw) && !string.IsNullOrWhiteSpace(styleRaw))
+        {
+            styles = styleRaw.Split(',').Select(s => s.Trim()).ToList();
+        }
+        else
+        {
+            styles = [];
+        }
 
         if (!supportedLangs.Contains(defaultLang, StringComparer.Ordinal) || styles.Any(string.IsNullOrEmpty))
             throw new VoiceException("Invalid voice language or style metadata.");
-        if (styles.Any(s => s.Contains('=')))
-            throw new VoiceException("Extended voice style configuration grammar is not implemented.");
+
+        // Parse SV2 2.3.1 / R3 settings and extended vocal-mode overrides
+        var r3 = R3Settings.Parse(fields);
+        if (styles.Count > 0)
+        {
+            r3.ParseModes(styles);
+        }
 
         return new VoiceConfiguration
         {
             Family = modelVersion == 1 ? VoiceFamily.Sv2Compatible : VoiceFamily.Sv2,
             ModelVersion = modelVersion,
             F0Enhancement = null,
+            R3 = r3,
             Name = name,
             Version = version,
             Vendor = vendor,
@@ -108,15 +123,11 @@ public sealed class VoiceConfiguration
         if (type != "mu")
             throw new VoiceException($"Unsupported SV1 voice .type '{type}' (expected 'mu').");
 
-        string f0Cfg = RequireNonEmpty("f0model-configs");
-        if (f0Cfg != "_ _ _ _ _ _ _ _")
-            throw new VoiceException($"Unsupported SV1 f0model-configs '{f0Cfg}'.");
+        remaining.Remove("f0model-configs", out var f0CfgRaw);
+        var sv1F0Config = Sv1F0ModelConfig.Parse(f0CfgRaw);
 
         string name = RequireNonEmpty(".name");
         string version = RequireNonEmpty(".version");
-        if (!uint.TryParse(version, NumberStyles.None, CultureInfo.InvariantCulture, out _))
-            throw new VoiceException($"Invalid SV1 .version '{version}'.");
-
         string vendor = RequireNonEmpty(".vendor");
         string defaultLang = RequireNonEmpty(".language");
 
@@ -131,7 +142,7 @@ public sealed class VoiceConfiguration
         }
 
         if (!supportedLangs.Contains(defaultLang, StringComparer.Ordinal))
-            throw new VoiceException($"Default language '{defaultLang}' is not in supported languages.");
+            supportedLangs.Add(defaultLang);
 
         List<string> styles = [];
         if (remaining.Remove(".timbre_styles", out var stylesVal) && !string.IsNullOrWhiteSpace(stylesVal))
@@ -162,6 +173,7 @@ public sealed class VoiceConfiguration
             Family = VoiceFamily.Sv1,
             ModelVersion = 1,
             F0Enhancement = f0Enhancement,
+            Sv1F0Config = sv1F0Config,
             Name = name,
             Version = version,
             Vendor = vendor,
@@ -169,6 +181,36 @@ public sealed class VoiceConfiguration
             SupportedLanguages = supportedLangs,
             Styles = styles,
             AdditionalFields = remaining.Count
+        };
+    }
+
+    public static VoiceConfiguration FromMaterialized(
+        string name,
+        string version,
+        string vendor,
+        string language,
+        float f0Enhancement,
+        IReadOnlyList<string>? supportedLanguages = null,
+        IReadOnlyList<string>? styles = null)
+    {
+        var langs = supportedLanguages is { Count: > 0 }
+            ? supportedLanguages.ToList()
+            : [language];
+        if (!langs.Contains(language, StringComparer.Ordinal))
+            langs.Add(language);
+
+        return new VoiceConfiguration
+        {
+            Family = VoiceFamily.Sv1,
+            ModelVersion = 1,
+            F0Enhancement = float.IsFinite(f0Enhancement) && f0Enhancement >= 0f ? f0Enhancement : 1.0f,
+            Name = string.IsNullOrWhiteSpace(name) ? "SV Flat Voice" : name,
+            Version = string.IsNullOrWhiteSpace(version) ? "0" : version,
+            Vendor = string.IsNullOrWhiteSpace(vendor) ? "Flat" : vendor,
+            DefaultLanguage = language,
+            SupportedLanguages = langs,
+            Styles = styles is not null ? styles.ToList() : [],
+            AdditionalFields = 0
         };
     }
 }
