@@ -13,9 +13,12 @@ namespace RynthVPlugin.Rendering;
 [Renderer(PluginIds.RendererId, PluginIds.BridgeType)]
 public sealed class RynthvRenderer : IRenderer
 {
-    // Upstream rynthvx/score/context.rs wraps every SV1/SV2 phrase with 0.5s leading & trailing `sil`
-    // so bidirectional Duration/F0/Timbre context networks have clean silence boundaries.
+    // Upstream rynthvx/score/context.rs wraps every SV1/SV2 phrase with 0.5s leading & trailing `sil`.
+    // Because SynthV onset redistribution moves the first note's leading consonant into the end of the
+    // leading `sil` pad (preutterance), we keep 0.25s of lead-in via `Layout.leadingMs` so the first
+    // consonant plays naturally before `phrase.positionMs` and the vowel lands right on the beat.
     private const double ContextPadSeconds = 0.5;
+    private const double LeadKeepSeconds = 0.25;
     private const double TailKeepSeconds = 0.15;
     private const int OutputSampleRate = 44_100;
 
@@ -25,9 +28,9 @@ public sealed class RynthvRenderer : IRenderer
 
     public RenderResult Layout(RenderPhrase phrase) => new()
     {
-        leadingMs = phrase.leadingMs,
+        leadingMs = phrase.leadingMs + LeadKeepSeconds * 1000.0,
         positionMs = phrase.positionMs,
-        estimatedLengthMs = phrase.durationMs + phrase.leadingMs + TailKeepSeconds * 1000.0,
+        estimatedLengthMs = phrase.durationMs + phrase.leadingMs + (LeadKeepSeconds + TailKeepSeconds) * 1000.0,
     };
 
     public Task<RenderResult> Render(
@@ -59,7 +62,7 @@ public sealed class RynthvRenderer : IRenderer
             float firstTone = phrase.phones.Length > 0 ? phrase.phones[0].tone : 60f;
             float lastTone = phrase.phones.Length > 0 ? phrase.phones[^1].tone : firstTone;
 
-            // Always prepend 0.5s + phrase.leadingMs silence context (trimmed back after synthesis)
+            // Always prepend 0.5s + phrase.leadingMs silence context (outer 0.25s trimmed after synthesis)
             double leadingSilSec = ContextPadSeconds + Math.Max(0.0, phrase.leadingMs / 1000.0);
             notes.Add(new PhraseNoteInput(
                 DurationSeconds: leadingSilSec,
@@ -114,8 +117,9 @@ public sealed class RynthvRenderer : IRenderer
 
             float[] rawSamples44k = engine.RenderPhrase44k(notes);
 
-            // Trim the 0.5s leading context pad (preserving phrase.leadingMs) and trim excess trailing pad
-            int trimLead = (int)Math.Round(ContextPadSeconds * OutputSampleRate);
+            // Trim only the outer 0.25s of the 0.5s leading pad (keeping 0.25s + phrase.leadingMs
+            // for preutterance onset consonants) and trim excess trailing pad (keeping 0.15s tail).
+            int trimLead = (int)Math.Round(Math.Max(0.0, ContextPadSeconds - LeadKeepSeconds) * OutputSampleRate);
             int trimTail = (int)Math.Round(Math.Max(0.0, ContextPadSeconds - TailKeepSeconds) * OutputSampleRate);
             float[] samples44k;
             if (rawSamples44k.Length > trimLead)

@@ -488,4 +488,118 @@ Console.WriteLine("=== Running RynthV Pure C# Full-Port Verification Suite (M1 -
 
     Console.WriteLine("[PASS][M10] SV2 duration allocation scalar & obstruent bias parity verified.");
 }
-Console.WriteLine("=== ALL M1-M10 VERIFICATION & REGRESSION TESTS PASSED ===");
+// [M11] Onset redistribution (preutterance) & real SV1 vowel sustain verification
+{
+    // 1. ComputeOnsetPrefixLen: SV1 vs SV2 vs medial semivowel
+    var stopVowel = new (string? SourceClass, bool Sv2Break)[] { ("stop", false), ("vowel", false) };
+    if (Sv1VoiceEngine.ComputeOnsetPrefixLen(stopVowel, VoiceFamily.Sv1) != 1 ||
+        Sv1VoiceEngine.ComputeOnsetPrefixLen(stopVowel, VoiceFamily.Sv2) != 1)
+        throw new Exception("ComputeOnsetPrefixLen failed for [stop, vowel].");
+
+    var clusterVowel = new (string? SourceClass, bool Sv2Break)[] { ("stop", false), ("semivowel", false), ("vowel", false) };
+    // SV1 without vibmod stops at medial semivowel (index 1); SV2 drains both stop and semivowel (index 2)
+    if (Sv1VoiceEngine.ComputeOnsetPrefixLen(clusterVowel, VoiceFamily.Sv1, sv1F0Vibmod: false) != 1 ||
+        Sv1VoiceEngine.ComputeOnsetPrefixLen(clusterVowel, VoiceFamily.Sv1, sv1F0Vibmod: true) != 2 ||
+        Sv1VoiceEngine.ComputeOnsetPrefixLen(clusterVowel, VoiceFamily.Sv2) != 2)
+        throw new Exception("ComputeOnsetPrefixLen failed for [stop, semivowel, vowel].");
+
+    var consonantOnly = new (string? SourceClass, bool Sv2Break)[] { ("stop", false), ("fricative", false) };
+    if (Sv1VoiceEngine.ComputeOnsetPrefixLen(consonantOnly, VoiceFamily.Sv1) != 0 ||
+        Sv1VoiceEngine.ComputeOnsetPrefixLen(consonantOnly, VoiceFamily.Sv2) != 0)
+        throw new Exception("ComputeOnsetPrefixLen should return 0 when no core nucleus exists.");
+
+    var sv2BreathCore = new (string? SourceClass, bool Sv2Break)[] { ("stop", false), ("breath", true) };
+    if (Sv1VoiceEngine.ComputeOnsetPrefixLen(sv2BreathCore, VoiceFamily.Sv1) != 0 ||
+        Sv1VoiceEngine.ComputeOnsetPrefixLen(sv2BreathCore, VoiceFamily.Sv2) != 1)
+        throw new Exception("ComputeOnsetPrefixLen failed for SV2 breath/silence break core.");
+
+    // 2. RedistributeOnsets on synthetic phone set
+    static PhoneSet BuildPhoneSet(string name, string[] symbols, string[] classesBySym, string[] classes)
+    {
+        using var psMs = new MemoryStream();
+        using var bw = new BinaryWriter(psMs, System.Text.Encoding.UTF8, leaveOpen: true);
+        void WriteStr(string s) { var b = System.Text.Encoding.UTF8.GetBytes(s); bw.Write((uint)b.Length); bw.Write(b); }
+        void WriteArr(string[] a) { bw.Write((uint)a.Length); foreach (var s in a) WriteStr(s); }
+        bw.Write(PhoneSet.TypeId);
+        WriteStr(name);
+        WriteArr(symbols);
+        WriteArr(classesBySym);
+        WriteArr(symbols);
+        WriteArr(classes);
+        bw.Flush();
+        return PhoneSet.Parse(psMs.ToArray());
+    }
+    var langSet = BuildPhoneSet(
+        "japanese",
+        ["sil", "t", "e", "o"],
+        ["silence", "stop", "vowel", "vowel"],
+        ["silence", "stop", "vowel"]);
+    var rawNotes = new List<PhraseNoteInput>
+    {
+        new(0.5, 60f, 0f, 1, "japanese", ["sil"]),
+        new(1.0, 60f, 0f, 0, "japanese", ["t", "e"]),
+        new(1.0, 62f, 0f, 0, "japanese", ["t", "o"]),
+        new(0.5, 62f, 0f, 1, "japanese", ["sil"]),
+    };
+    var redist = Sv1VoiceEngine.RedistributeOnsets(rawNotes, [langSet], langSet, VoiceFamily.Sv2);
+    if (!redist[0].PhoneTokens.SequenceEqual(["sil", "t"]) ||
+        !redist[1].PhoneTokens.SequenceEqual(["e", "t"]) ||
+        !redist[2].PhoneTokens.SequenceEqual(["o"]) ||
+        !redist[3].PhoneTokens.SequenceEqual(["sil"]))
+        throw new Exception("RedistributeOnsets produced unexpected token layout.");
+
+    // 3. Real SV1 Luo Tianyi te+to sustain verification (no 500-700ms silence gap before vowel)
+    string svpkPath = Environment.GetEnvironmentVariable("RYNTHV_TEST_SVPK") ?? "";
+    if (File.Exists(svpkPath))
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "rynthv_m11_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            byte[] allBytes = File.ReadAllBytes(svpkPath);
+            int off = -1;
+            for (int i = 0; i <= Math.Min(allBytes.Length - 4, 4096); i++)
+                if (allBytes[i] == 0x50 && allBytes[i + 1] == 0x4B && allBytes[i + 2] == 0x03 && allBytes[i + 3] == 0x04) { off = i; break; }
+            using var ms = new MemoryStream(allBytes, off, allBytes.Length - off, writable: false);
+            using var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Read);
+            var nofsEntry = zip.Entries.First(e => e.Name.Equals("voice.nofs", StringComparison.OrdinalIgnoreCase));
+            string nofsPath = Path.Combine(tmpDir, "voice.nofs");
+            using (var es = nofsEntry.Open())
+            using (var os = File.Create(nofsPath))
+                es.CopyTo(os);
+
+            var engine = Sv1VoiceEngine.Load(nofsPath);
+            var teToNotes = new List<PhraseNoteInput>
+            {
+                new(0.5, 60f, 0f, 1, "japanese", ["sil"]),
+                new(1.0, 60f, 0f, 0, "japanese", ["t", "e"]),
+                new(1.0, 62f, 0f, 0, "japanese", ["t", "o"]),
+                new(0.5, 62f, 0f, 1, "japanese", ["sil"]),
+            };
+            float[] pcm = engine.RenderPhrase44k(teToNotes);
+            // Measure RMS in the early sustain window of note 1 (0.60s..1.10s) and note 2 (1.60s..2.10s)
+            static float WindowRms(float[] samples, double t0, double t1)
+            {
+                int i0 = Math.Clamp((int)(t0 * 44100), 0, samples.Length);
+                int i1 = Math.Clamp((int)(t1 * 44100), i0, samples.Length);
+                double sumSq = 0;
+                for (int i = i0; i < i1; i++) sumSq += samples[i] * samples[i];
+                return i1 > i0 ? (float)Math.Sqrt(sumSq / (i1 - i0)) : 0f;
+            }
+            float rmsNote1Early = WindowRms(pcm, 0.60, 1.10);
+            float rmsNote2Early = WindowRms(pcm, 1.60, 2.10);
+            if (rmsNote1Early < 0.02f || rmsNote2Early < 0.02f)
+                throw new Exception($"Early vowel sustain too quiet (note1={rmsNote1Early:F4}, note2={rmsNote2Early:F4}); onset redistribution regression!");
+            Console.WriteLine($"[PASS][M11] Onset redistribution & real SV1 te+to sustain verified (earlyRMS: n1={rmsNote1Early:F4}, n2={rmsNote2Early:F4}).");
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, true);
+        }
+    }
+    else
+    {
+        Console.WriteLine("[PASS][M11] Onset redistribution unit tests verified.");
+    }
+}
+Console.WriteLine("=== ALL M1-M11 VERIFICATION & REGRESSION TESTS PASSED ===");
