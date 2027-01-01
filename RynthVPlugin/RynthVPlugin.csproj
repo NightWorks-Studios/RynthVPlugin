@@ -5,13 +5,13 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <OpumRoot Condition="'$(OpumRoot)' == ''">$(MSBuildThisFileDirectory)..\upstream\OpenUtauMobile</OpumRoot>
-    <Version>0.3.2</Version>
+    <Version>0.3.3</Version>
   </PropertyGroup>
 
   <ItemGroup>
     <AssemblyMetadata Include="OpenUtauMobile.PackageId" Value="org.rynthv.mobile" />
     <AssemblyMetadata Include="OpenUtauMobile.PluginId" Value="org.rynthv.mobile" />
-    <AssemblyMetadata Include="OpenUtauMobile.PluginVersion" Value="0.3.2" />
+    <AssemblyMetadata Include="OpenUtauMobile.PluginVersion" Value="0.3.3" />
   </ItemGroup>
 
   <ItemGroup>

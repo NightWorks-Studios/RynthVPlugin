@@ -119,6 +119,102 @@ public sealed class Sv1VoiceEngine
     }
 
     /// <summary>
+    /// Exact port of upstream rynthvx/src/synthesis/score/records.rs::onset_prefix_len.
+    /// Computes how many leading onset consonant phonemes before the syllable nucleus (vowel/diphthong)
+    /// belong to the tail of the preceding note (SynthV preutterance convention).
+    /// </summary>
+    public static int ComputeOnsetPrefixLen(
+        IReadOnlyList<(string? SourceClass, bool Sv2Break)> classes,
+        VoiceFamily family,
+        bool sv1F0Vibmod = false)
+    {
+        bool hasCore = false;
+        int? firstStop = null;
+        for (int i = 0; i < classes.Count; i++)
+        {
+            var (cls, sv2Break) = classes[i];
+            bool vowel = cls is "vowel" or "diphthong";
+            bool core = family == VoiceFamily.Sv1
+                ? vowel
+                : (vowel || sv2Break);
+            bool stop = core
+                || (family == VoiceFamily.Sv1
+                    && !sv1F0Vibmod
+                    && i > 0
+                    && cls == "semivowel");
+            if (core) hasCore = true;
+            if (stop && !firstStop.HasValue) firstStop = i;
+        }
+        return hasCore ? (firstStop ?? 0) : 0;
+    }
+
+    /// <summary>
+    /// Exact port of upstream rynthvx/src/synthesis/score/records.rs::redistribute_onsets_with_sv1_vibmod.
+    /// Moves each note's leading onset consonants to the end of the preceding note so every note starts
+    /// with its sustained nucleus (index 0) and ends with the next note's onset consonant, matching the
+    /// exact training layout of both SV1 and SV2 duration/F0/timbre models.
+    /// </summary>
+    public static List<PhraseNoteInput> RedistributeOnsets(
+        IReadOnlyList<PhraseNoteInput> notes,
+        IReadOnlyList<PhoneSet> languagePhoneSets,
+        PhoneSet unifiedPhoneSet,
+        VoiceFamily family,
+        bool sv1F0Vibmod = false)
+    {
+        var working = new List<PhraseNoteInput>(notes.Count);
+        var prefixes = new int[notes.Count];
+
+        for (int i = 0; i < notes.Count; i++)
+        {
+            var note = notes[i];
+            working.Add(note);
+            if (note.PhoneTokens.Length <= 1)
+            {
+                prefixes[i] = 0;
+                continue;
+            }
+
+            var classes = new (string? SourceClass, bool Sv2Break)[note.PhoneTokens.Length];
+            for (int p = 0; p < note.PhoneTokens.Length; p++)
+            {
+                string tok = note.PhoneTokens[p];
+                var resolved = PhoneSet.ResolveExplicit(languagePhoneSets, unifiedPhoneSet, note.Language, tok);
+                bool sv2Break = tok is "sil" or "pau" || resolved.SourceClass is "silence" or "breath";
+                classes[p] = (resolved.SourceClass, sv2Break);
+            }
+            prefixes[i] = ComputeOnsetPrefixLen(classes, family, sv1F0Vibmod);
+        }
+
+        int? previous = null;
+        for (int i = 0; i < working.Count; i++)
+        {
+            if (working[i].Kind == 2 || (working[i].Kind == 0 && working[i].PhoneTokens.Length == 0))
+                continue;
+
+            int drain = prefixes[i];
+            if (previous.HasValue && drain > 0 && drain < working[i].PhoneTokens.Length)
+            {
+                int prevIdx = previous.Value;
+                var prevTokens = working[prevIdx].PhoneTokens;
+                var curTokens = working[i].PhoneTokens;
+
+                var mergedPrev = new string[prevTokens.Length + drain];
+                Array.Copy(prevTokens, 0, mergedPrev, 0, prevTokens.Length);
+                Array.Copy(curTokens, 0, mergedPrev, prevTokens.Length, drain);
+
+                var remainCur = new string[curTokens.Length - drain];
+                Array.Copy(curTokens, drain, remainCur, 0, remainCur.Length);
+
+                working[prevIdx] = working[prevIdx] with { PhoneTokens = mergedPrev };
+                working[i] = working[i] with { PhoneTokens = remainCur };
+            }
+            previous = i;
+        }
+
+        return working;
+    }
+
+    /// <summary>
     /// Synthesizes a phrase to 44,100 Hz mono float PCM (resampled from native 48,000 Hz vocoder output).
     /// </summary>
     public float[] RenderPhrase44k(IReadOnlyList<PhraseNoteInput> notes, float[]? pitchOverrideMidi = null)
@@ -127,12 +223,14 @@ public sealed class Sv1VoiceEngine
 
         if (Family == VoiceFamily.Sv2)
         {
-            var durRes = _sv2Duration!.Predict(notes);
+            var alignedNotes = RedistributeOnsets(
+                notes, _sv2Duration!.LanguagePhoneSets, _sv2Duration.UnifiedPhoneSet, Family);
+            var durRes = _sv2Duration.Predict(alignedNotes);
             if (durRes.Duration.TotalFrames < 4) return [];
 
-            var f0 = _sv2F0!.Predict(notes, durRes.Duration, pitchOverrideMidi);
+            var f0 = _sv2F0!.Predict(alignedNotes, durRes.Duration, pitchOverrideMidi);
             var phys72 = _sv2Timbre!.Execute(
-                notes,
+                alignedNotes,
                 durRes.Duration.Phones,
                 f0,
                 durRes.ImpulseValues,
@@ -142,12 +240,20 @@ public sealed class Sv1VoiceEngine
         }
 
         // SV1, SV Flat, or SV2-Compatible
+        var langSets = Family == VoiceFamily.Sv2Compatible
+            ? _compatDuration!.LanguagePhoneSets
+            : _sv1Duration!.LanguagePhoneSets;
+        var unifiedSet = Family == VoiceFamily.Sv2Compatible
+            ? _compatDuration!.UnifiedPhoneSet
+            : _sv1Duration!.UnifiedPhoneSet;
+        var alignedSv1 = RedistributeOnsets(notes, langSets, unifiedSet, Family);
+
         var dur = Family == VoiceFamily.Sv2Compatible
-            ? _compatDuration!.Predict(notes)
-            : _sv1Duration!.Predict(notes);
+            ? _compatDuration!.Predict(alignedSv1)
+            : _sv1Duration!.Predict(alignedSv1);
         if (dur.TotalFrames < 4) return [];
 
-        var f0Sv1 = _sv1F0!.Predict(notes, dur, Config.F0Enhancement ?? 0.0f);
+        var f0Sv1 = _sv1F0!.Predict(alignedSv1, dur, Config.F0Enhancement ?? 0.0f);
         if (pitchOverrideMidi is not null)
         {
             int len = Math.Min(f0Sv1.Length, pitchOverrideMidi.Length);
@@ -158,7 +264,7 @@ public sealed class Sv1VoiceEngine
             }
         }
 
-        var phys72Sv1 = _sv1Timbre!.Render(notes, dur, f0Sv1);
+        var phys72Sv1 = _sv1Timbre!.Render(alignedSv1, dur, f0Sv1);
         var pcm48kSv1 = Vocoder.RenderMono48k(phys72Sv1);
         return Resample48kTo44100(pcm48kSv1);
     }
