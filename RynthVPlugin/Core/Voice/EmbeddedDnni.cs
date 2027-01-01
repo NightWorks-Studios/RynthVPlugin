@@ -44,6 +44,8 @@ public sealed class EmbeddedModel
     public EmbeddedNode[] Nodes { get; }
     public int Root => Nodes.Length - 1;
 
+    public static EmbeddedModel FromNodes(uint version, EmbeddedNode[] nodes) => new(version, nodes);
+
     private EmbeddedModel(uint version, EmbeddedNode[] nodes)
     {
         Version = version;

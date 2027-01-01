@@ -9,8 +9,9 @@ namespace RynthVPlugin.Core.Engine;
 /// <summary>
 /// Unified loaded SynthV voice engine supporting:
 /// - SV1 (voice.nofs)
-/// - SV2-Compatible (.dnni, model-version = 1)
-/// - SV2 (.dnni, model-version = 2)
+/// - R2 AI Flat / SV Flat (.nofs JSON/SVDB + .dnni models, or materialized manifest.json)
+/// - SV2-Compatible (.dnni, model-version = 1, with optional shared external duration model)
+/// - SV2 / SV2 2.3.1 (.dnni, model-version = 2, compact R3 vocoder, shared external duration model)
 /// Thread-safe cached per voice path/directory.
 /// </summary>
 public sealed class Sv1VoiceEngine
@@ -19,7 +20,7 @@ public sealed class Sv1VoiceEngine
     public VoiceFamily Family => Config.Family;
     public ulong Identity { get; }
 
-    // SV1 / SV2-Compatible stages
+    // SV1 / SV Flat / SV2-Compatible stages
     private readonly Sv1DurationStage? _sv1Duration;
     private readonly CompatibleDurationStage? _compatDuration;
     private readonly Sv1F0Stage? _sv1F0;
@@ -30,7 +31,7 @@ public sealed class Sv1VoiceEngine
     private readonly Sv2F0Stage? _sv2F0;
     private readonly Sv2TimbreStage? _sv2Timbre;
 
-    // Shared vocoder (supports both SV1 and SV2 PositionalGru)
+    // Shared vocoder (supports SV1, SV2 PositionalGru, and SV2 2.3.1 Compact R3)
     public Sv1VocoderStage Vocoder { get; }
 
     private Sv1VoiceEngine(NofsVoicePackage pkg)
@@ -41,6 +42,16 @@ public sealed class Sv1VoiceEngine
         _sv1F0 = new Sv1F0Stage(pkg.F0Model);
         _sv1Timbre = new Sv1TimbreStage(pkg.TimbreModel);
         Vocoder = new Sv1VocoderStage(pkg.VocoderModel);
+    }
+
+    private Sv1VoiceEngine(SvFlatVoicePackage pkg)
+    {
+        Config = pkg.Configuration;
+        Identity = 0;
+        _sv1Duration = new Sv1DurationStage(pkg.DurationTree);
+        _sv1F0 = new Sv1F0Stage(pkg.F0Tree);
+        _sv1Timbre = new Sv1TimbreStage(pkg.TimbreTree);
+        Vocoder = new Sv1VocoderStage(pkg.VocoderTree);
     }
 
     private Sv1VoiceEngine(DnniVoicePackage pkg, ulong identity)
@@ -65,26 +76,45 @@ public sealed class Sv1VoiceEngine
 
     public static Sv1VoiceEngine Load(string voicePathOrDir, string? pluginDataDir = null)
     {
+        // 1. Materialized Flat (manifest.json)
+        if (SvFlatVoicePackage.IsMaterializedFlat(voicePathOrDir))
+        {
+            return new Sv1VoiceEngine(SvFlatVoicePackage.Load(voicePathOrDir, pluginDataDir));
+        }
+
+        // 2. R2 AI Flat profile (.nofs with SVDB or JSON header)
+        if (SvFlatVoicePackage.IsFlatProfile(voicePathOrDir))
+        {
+            return new Sv1VoiceEngine(SvFlatVoicePackage.Load(voicePathOrDir, pluginDataDir));
+        }
+
+        // 3. Directory: could be Flat profile directory, SV1 directory, or SV2 .dnni directory
         if (Directory.Exists(voicePathOrDir))
         {
-            var pkg = DnniVoicePackage.Load(voicePathOrDir);
+            string? flatProfile = SvFlatVoicePackage.ResolveFlatProfileFile(voicePathOrDir);
+            if (flatProfile is not null)
+                return new Sv1VoiceEngine(SvFlatVoicePackage.Load(flatProfile, pluginDataDir));
+
+            var pkg = DnniVoicePackage.Load(voicePathOrDir, pluginDataDir);
             ulong identity = string.IsNullOrEmpty(pluginDataDir)
                 ? 0UL
                 : ContextStore.GetIdentityOrDefault(pluginDataDir, pkg.Configuration.Name, pkg.Configuration.ModelVersion);
             return new Sv1VoiceEngine(pkg, identity);
         }
 
+        // 4. Single .dnni file inside an SV2 directory
         if (voicePathOrDir.EndsWith(".dnni", StringComparison.OrdinalIgnoreCase))
         {
             string dir = Path.GetDirectoryName(Path.GetFullPath(voicePathOrDir))
                 ?? throw new VoiceException("Invalid .dnni file path.");
-            var pkg = DnniVoicePackage.Load(dir);
+            var pkg = DnniVoicePackage.Load(dir, pluginDataDir);
             ulong identity = string.IsNullOrEmpty(pluginDataDir)
                 ? 0UL
                 : ContextStore.GetIdentityOrDefault(pluginDataDir, pkg.Configuration.Name, pkg.Configuration.ModelVersion);
             return new Sv1VoiceEngine(pkg, identity);
         }
 
+        // 5. Standard SV1 voice.nofs
         return new Sv1VoiceEngine(NofsVoicePackage.Load(voicePathOrDir));
     }
 
@@ -111,7 +141,7 @@ public sealed class Sv1VoiceEngine
             return Resample48kTo44100(pcm48k);
         }
 
-        // SV1 or SV2-Compatible
+        // SV1, SV Flat, or SV2-Compatible
         var dur = Family == VoiceFamily.Sv2Compatible
             ? _compatDuration!.Predict(notes)
             : _sv1Duration!.Predict(notes);

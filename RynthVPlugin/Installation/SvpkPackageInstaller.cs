@@ -16,9 +16,9 @@ public sealed class SvpkPackageInstaller : ISingerPackageInstaller
 {
     public SingerInstallerDescriptor Descriptor => new(
         Id: PluginIds.SvpkInstallerId,
-        DisplayName: "SynthV 声库 (.svpk / .dnni / .zip)",
+        DisplayName: "SynthV 声库 (.svpk / .sfpk / .dnni / .zip)",
         SingerTypeIds: [PluginIds.SingerTypeId],
-        Extensions: [".svpk", ".dnni", ".zip"],
+        Extensions: [".svpk", ".sfpk", ".dnni", ".zip"],
         MimeTypes: ["application/octet-stream", "application/zip"]);
 
     public ValueTask<ISingerInstallSession> CreateSessionAsync(
@@ -101,15 +101,17 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
         var entries = archive.Entries;
 
         var nofsEntry = entries.FirstOrDefault(e =>
-            e.FullName.EndsWith("voice.nofs", StringComparison.OrdinalIgnoreCase));
+            e.FullName.EndsWith(".nofs", StringComparison.OrdinalIgnoreCase));
         bool hasDnni = entries.Any(e =>
             e.FullName.EndsWith(".dnni", StringComparison.OrdinalIgnoreCase));
+        bool hasManifest = entries.Any(e =>
+            e.Name.Equals("manifest.json", StringComparison.OrdinalIgnoreCase));
 
-        if (nofsEntry is null && !hasDnni)
+        if (nofsEntry is null && !hasDnni && !hasManifest)
         {
             throw new SingerInstallException(
                 "svpk.missing_models",
-                "声库包中未找到 SV1 (voice.nofs) 或 SV2 (.dnni) 核心模型文件。")
+                "声库包中未找到 SV1 (voice.nofs)、SV Flat (.nofs / manifest.json) 或 SV2 (.dnni) 核心模型文件。")
             { IsTerminal = true };
         }
 
@@ -153,7 +155,15 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
             }
         }
 
-        if (extractedNofs is not null)
+        if (SvFlatVoicePackage.IsMaterializedFlat(stageAbs))
+        {
+            DetectFlatMetadata(stageAbs, Path.Combine(stageAbs, "manifest.json"), _detectedName);
+        }
+        else if (SvFlatVoicePackage.ResolveFlatProfileFile(stageAbs) is string flatNofs)
+        {
+            DetectFlatMetadata(stageAbs, flatNofs, _detectedName);
+        }
+        else if (extractedNofs is not null)
         {
             _voiceFormat = "sv1";
             _voiceFileRel = "voice.nofs";
@@ -174,6 +184,29 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
         }
 
         return BuildView();
+    }
+
+    private void DetectFlatMetadata(string stageAbs, string profileOrManifestPath, string fallbackName)
+    {
+        _voiceFormat = "sv-flat";
+        _voiceFileRel = Path.GetRelativePath(stageAbs, profileOrManifestPath).Replace('\\', '/');
+        if (string.IsNullOrWhiteSpace(_detectedName))
+            _detectedName = fallbackName;
+
+        var cfg = SvFlatVoicePackage.TryReadConfiguration(profileOrManifestPath);
+        if (cfg is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(cfg.Name))
+                _detectedName = cfg.Name;
+            if (!string.IsNullOrWhiteSpace(cfg.Vendor))
+                _detectedAuthor = cfg.Vendor;
+            if (!string.IsNullOrWhiteSpace(cfg.Version))
+                _detectedVersion = cfg.Version;
+            if (!string.IsNullOrWhiteSpace(cfg.DefaultLanguage))
+                _detectedLang = cfg.DefaultLanguage.ToLowerInvariant();
+        }
+        if (!SupportedLanguages.Contains(_detectedLang))
+            _detectedLang = "japanese";
     }
 
     private void DetectDnniMetadata(string stageAbs, string fallbackName)
@@ -266,6 +299,7 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
         {
             "sv2" => "SV2",
             "sv2-compat" => "SV2 兼容",
+            "sv-flat" => "SV Flat",
             _ => "SV1"
         };
 
@@ -307,14 +341,18 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
         var contents = ImmutableArray.CreateBuilder<InstallContent>();
         string formatDesc = _voiceFormat switch
         {
-            "sv2" => "SV2 (.dnni v3 / model-version 2)",
+            "sv2" => "SV2 / SV2 2.3.1 (.dnni v3 / model-version 2)",
             "sv2-compat" => "SV2 兼容 (.dnni v3 / model-version 1)",
+            "sv-flat" => "SV Flat (R2 AI Flat)",
             _ => "SV1 (.svpk / voice.nofs)"
         };
 
-        string extraHint = _voiceFormat != "sv1"
-            ? "\n上下文：默认 identity = 0（可选在插件设置中导入 context.json）"
-            : "";
+        string extraHint = _voiceFormat switch
+        {
+            "sv2" or "sv2-compat" => "\n提示：支持默认 identity = 0（可选在插件设置导入 context.json 与外置共享时长模型）",
+            "sv-flat" => "\n提示：若声库未内嵌 models/，请在插件设置中导入 SV Flat 共享模型目录",
+            _ => ""
+        };
 
         contents.Add(new InstallContent(
             InstallContentKind.Information,
