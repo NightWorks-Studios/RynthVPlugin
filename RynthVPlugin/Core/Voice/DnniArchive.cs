@@ -365,16 +365,6 @@ public sealed class DnniVoicePackage
 
     public static VoiceConfiguration? TryReadConfiguration(string directory)
     {
-        foreach (string path in Directory.EnumerateFiles(directory, "*.dnni", SearchOption.AllDirectories))
-        {
-            try
-            {
-                var archive = DnniArchive.Load(path);
-                if (archive.FindIndex(DnniFormatV3.ConfigurationId) is int cfgIdx)
-                    return VoiceConfiguration.ParseDnni(archive.Read(cfgIdx));
-            }
-            catch { }
-        }
-        return null;
+        return DnniArtworkExtractor.TryReadConfigurationStreaming(directory);
     }
 }

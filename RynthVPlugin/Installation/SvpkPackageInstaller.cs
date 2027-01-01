@@ -10,7 +10,7 @@ namespace RynthVPlugin.Installation;
 
 /// <summary>
 /// Registers a SynthV voicebank installer inside OpenUtau Mobile's "Install Singer" flow,
-/// supporting SV1 (.svpk) as well as SV2 / SV2-Compatible (.zip containing .dnni or single .dnni).
+/// supporting SV1 (.svpk), SV Flat (.sfpk / .zip), and SV2 / SV2-Compatible (.zip containing .dnni or single .dnni).
 /// </summary>
 public sealed class SvpkPackageInstaller : ISingerPackageInstaller
 {
@@ -50,6 +50,8 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
     private string _voiceFormat = "sv1";
     private string _voiceFileRel = "voice.nofs";
     private string? _licenseText;
+    private string? _avatarStagedAbs;
+    private string? _portraitStagedAbs;
     private string? _portraitRelPath;
 
     private Guid? _preparedPlanId;
@@ -85,7 +87,7 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
             return BuildView();
         }
 
-        // Case 2: .svpk or .zip archive
+        // Case 2: .svpk, .sfpk or .zip archive
         long zipOffset = FindZipHeaderOffset(localPkg);
         if (zipOffset < 0)
         {
@@ -145,15 +147,22 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
                 extractedNofs = dest;
             }
             else if (entry.Name.Equals("profile.png", StringComparison.OrdinalIgnoreCase) ||
-                     (string.IsNullOrEmpty(_portraitRelPath) && entry.Name.Equals("avatar.png", StringComparison.OrdinalIgnoreCase)))
+                     (string.IsNullOrEmpty(_avatarStagedAbs) && entry.Name.Equals("avatar.png", StringComparison.OrdinalIgnoreCase)))
             {
-                _portraitRelPath = Path.GetRelativePath(_ctx.Workspace.RootPath, dest).Replace('\\', '/');
+                _avatarStagedAbs = dest;
+            }
+            else if (entry.Name.Equals("background.png", StringComparison.OrdinalIgnoreCase) ||
+                     (string.IsNullOrEmpty(_portraitStagedAbs) && entry.Name.Equals("portrait.png", StringComparison.OrdinalIgnoreCase)))
+            {
+                _portraitStagedAbs = dest;
             }
             else if (entry.Name.Equals("license.txt", StringComparison.OrdinalIgnoreCase))
             {
                 _licenseText = await File.ReadAllTextAsync(dest, Encoding.UTF8, cancellationToken);
             }
         }
+
+        NormalizeLooseArtwork(stageAbs);
 
         if (SvFlatVoicePackage.IsMaterializedFlat(stageAbs))
         {
@@ -178,12 +187,54 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
             DetectDnniMetadata(stageAbs, _detectedName);
         }
 
+        UpdatePreviewImageRelPath(stageAbs);
+
         if (!SupportedLanguages.Contains(_detectedLang))
         {
             _detectedLang = "mandarin";
         }
 
         return BuildView();
+    }
+
+    private void NormalizeLooseArtwork(string stageAbs)
+    {
+        // Copy subdirectory profile/avatar/background/portrait PNGs to stage root so they are consistently discoverable
+        string rootProfile = Path.Combine(stageAbs, "profile.png");
+        if (!File.Exists(rootProfile) && !string.IsNullOrEmpty(_avatarStagedAbs) && File.Exists(_avatarStagedAbs))
+        {
+            try { File.Copy(_avatarStagedAbs, rootProfile, overwrite: true); } catch { }
+        }
+
+        string rootBg = Path.Combine(stageAbs, "background.png");
+        if (!File.Exists(rootBg) && !string.IsNullOrEmpty(_portraitStagedAbs) && File.Exists(_portraitStagedAbs))
+        {
+            try { File.Copy(_portraitStagedAbs, rootBg, overwrite: true); } catch { }
+        }
+    }
+
+    private void UpdatePreviewImageRelPath(string stageAbs)
+    {
+        string? previewAbs = null;
+        string rootBg = Path.Combine(stageAbs, "background.png");
+        string rootProfile = Path.Combine(stageAbs, "profile.png");
+        string rootAvatar = Path.Combine(stageAbs, "avatar.png");
+
+        if (File.Exists(rootProfile))
+            previewAbs = rootProfile;
+        else if (File.Exists(rootAvatar))
+            previewAbs = rootAvatar;
+        else if (File.Exists(rootBg))
+            previewAbs = rootBg;
+        else if (!string.IsNullOrEmpty(_avatarStagedAbs) && File.Exists(_avatarStagedAbs))
+            previewAbs = _avatarStagedAbs;
+        else if (!string.IsNullOrEmpty(_portraitStagedAbs) && File.Exists(_portraitStagedAbs))
+            previewAbs = _portraitStagedAbs;
+
+        if (!string.IsNullOrEmpty(previewAbs))
+        {
+            _portraitRelPath = Path.GetRelativePath(_ctx.Workspace.RootPath, previewAbs).Replace('\\', '/');
+        }
     }
 
     private void DetectFlatMetadata(string stageAbs, string profileOrManifestPath, string fallbackName)
@@ -221,11 +272,20 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
         {
             if (!string.IsNullOrWhiteSpace(cfg.Name))
                 _detectedName = cfg.Name;
+            if (!string.IsNullOrWhiteSpace(cfg.Vendor))
+                _detectedAuthor = cfg.Vendor;
             if (!string.IsNullOrWhiteSpace(cfg.DefaultLanguage))
                 _detectedLang = cfg.DefaultLanguage.ToLowerInvariant();
-            _detectedVersion = $"MV{cfg.ModelVersion}";
+            _detectedVersion = !string.IsNullOrWhiteSpace(cfg.Version)
+                ? $"{cfg.Version} (MV{cfg.ModelVersion})"
+                : $"MV{cfg.ModelVersion}";
             _voiceFormat = cfg.Family == VoiceFamily.Sv2 ? "sv2" : "sv2-compat";
         }
+
+        // Extract embedded SV2 avatar (profile.png) & portrait (background.png) from .dnni archives
+        DnniArtworkExtractor.ExtractAndSave(stageAbs);
+        UpdatePreviewImageRelPath(stageAbs);
+
         if (!SupportedLanguages.Contains(_detectedLang))
             _detectedLang = "mandarin";
     }
@@ -428,6 +488,10 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
             : File.Exists(Path.Combine(stageAbs, "avatar.png")) ? "avatar.png"
             : "";
 
+        string portraitFile = File.Exists(Path.Combine(stageAbs, "background.png")) ? "background.png"
+            : File.Exists(Path.Combine(stageAbs, "portrait.png")) ? "portrait.png"
+            : avatarFile;
+
         var manifest = new Dictionary<string, string>
         {
             ["id"] = singerId,
@@ -437,7 +501,8 @@ internal sealed class SvpkInstallSession : ISingerInstallSession
             ["version"] = _detectedVersion,
             ["voice_format"] = _voiceFormat,
             ["voice_file"] = _voiceFileRel,
-            ["avatar"] = avatarFile
+            ["avatar"] = avatarFile,
+            ["portrait"] = portraitFile
         };
         string json = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
         await File.WriteAllTextAsync(
