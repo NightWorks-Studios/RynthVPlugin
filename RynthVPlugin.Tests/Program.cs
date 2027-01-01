@@ -467,4 +467,25 @@ Console.WriteLine("=== Running RynthV Pure C# Full-Port Verification Suite (M1 -
 
     Console.WriteLine("[PASS][M9] SV2 DNNI artwork ID/PNG classification & SvSinger fallback verified.");
 }
-Console.WriteLine("=== ALL M1-M9 VERIFICATION & REGRESSION TESTS PASSED ===");
+
+// [M10] SV2 duration allocation scalar (0.5*x + 0.5) & obstruent bias (-ln(1.25)) parity tests
+{
+    if (MathF.Abs(Sv2DurationStage.ToSv2AllocationScalar(-1.0f) - 0.0f) > 1e-6f ||
+        MathF.Abs(Sv2DurationStage.ToSv2AllocationScalar(0.0f) - 0.5f) > 1e-6f ||
+        MathF.Abs(Sv2DurationStage.ToSv2AllocationScalar(1.0f) - 1.0f) > 1e-6f)
+        throw new Exception("Sv2DurationStage.ToSv2AllocationScalar mismatch.");
+
+    if (MathF.Abs(Sv2DurationStage.ObstruentBias - MathF.Log(0.8f)) > 1e-6f)
+        throw new Exception("Sv2DurationStage.ObstruentBias mismatch.");
+
+    if (!Sv2DurationStage.IsObstruentClass("stop") ||
+        !Sv2DurationStage.IsObstruentClass("affricate") ||
+        !Sv2DurationStage.IsObstruentClass("fricative") ||
+        !Sv2DurationStage.IsObstruentClass("aspirate") ||
+        Sv2DurationStage.IsObstruentClass("vowel") ||
+        Sv2DurationStage.IsObstruentClass("nasal"))
+        throw new Exception("Sv2DurationStage.IsObstruentClass mismatch.");
+
+    Console.WriteLine("[PASS][M10] SV2 duration allocation scalar & obstruent bias parity verified.");
+}
+Console.WriteLine("=== ALL M1-M10 VERIFICATION & REGRESSION TESTS PASSED ===");

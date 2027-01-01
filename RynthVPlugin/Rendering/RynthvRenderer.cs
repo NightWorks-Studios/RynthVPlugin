@@ -7,12 +7,18 @@ using RynthVPlugin.Provider;
 namespace RynthVPlugin.Rendering;
 
 /// <summary>
-/// 100% pure-C# in-process SV1 &amp; SV2 synthesis IRenderer (port of cubeww/rynthv) registered via [Renderer]
-/// for OpenUtau Mobile V2 (Contract v7). No external server or native .so required.
+/// 100% pure-C# in-process SV1 &amp; SV2 synthesis IRenderer (port of cubeww/rynthv / ItsPoofy/rynthvx)
+/// registered via [Renderer] for OpenUtau Mobile V2 (Contract v7). No external server or native .so required.
 /// </summary>
 [Renderer(PluginIds.RendererId, PluginIds.BridgeType)]
 public sealed class RynthvRenderer : IRenderer
 {
+    // Upstream rynthvx/score/context.rs wraps every SV1/SV2 phrase with 0.5s leading & trailing `sil`
+    // so bidirectional Duration/F0/Timbre context networks have clean silence boundaries.
+    private const double ContextPadSeconds = 0.5;
+    private const double TailKeepSeconds = 0.15;
+    private const int OutputSampleRate = 44_100;
+
     public USingerType SingerType => PluginIds.BridgeType;
     public bool SupportsRenderPitch => false;
     public bool SupportsExpression(UExpressionDescriptor descriptor) => false;
@@ -21,7 +27,7 @@ public sealed class RynthvRenderer : IRenderer
     {
         leadingMs = phrase.leadingMs,
         positionMs = phrase.positionMs,
-        estimatedLengthMs = phrase.durationMs + phrase.leadingMs,
+        estimatedLengthMs = phrase.durationMs + phrase.leadingMs + TailKeepSeconds * 1000.0,
     };
 
     public Task<RenderResult> Render(
@@ -49,36 +55,81 @@ public sealed class RynthvRenderer : IRenderer
             var engine = Sv1EngineCache.GetOrLoadVoice(svSinger.VoiceFilePath, svSinger.PluginDataDirectory);
             var dict = Sv1EngineCache.GetOrLoadDictionary(svSinger.PluginDataDirectory);
 
-            var notes = new List<PhraseNoteInput>(phrase.phones.Length + 2);
-            // Leading silence pad for stable acoustic/vocoder context
-            if (phrase.leadingMs > 5.0)
-            {
-                notes.Add(new PhraseNoteInput(
-                    DurationSeconds: phrase.leadingMs / 1000.0,
-                    PitchMidi: phrase.phones.Length > 0 ? phrase.phones[0].tone : 60f,
-                    PitchOffset: 0f,
-                    Kind: 1,
-                    Language: svSinger.Language,
-                    PhoneTokens: ["sil"]));
-            }
+            var notes = new List<PhraseNoteInput>(phrase.phones.Length + 4);
+            float firstTone = phrase.phones.Length > 0 ? phrase.phones[0].tone : 60f;
+            float lastTone = phrase.phones.Length > 0 ? phrase.phones[^1].tone : firstTone;
 
+            // Always prepend 0.5s + phrase.leadingMs silence context (trimmed back after synthesis)
+            double leadingSilSec = ContextPadSeconds + Math.Max(0.0, phrase.leadingMs / 1000.0);
+            notes.Add(new PhraseNoteInput(
+                DurationSeconds: leadingSilSec,
+                PitchMidi: firstTone,
+                PitchOffset: 0f,
+                Kind: 1,
+                Language: svSinger.Language,
+                PhoneTokens: ["sil"]));
+
+            double cursorMs = phrase.positionMs;
             foreach (var phone in phrase.phones)
             {
                 cancellation.Token.ThrowIfCancellationRequested();
+
+                // Preserve any inter-note silence gap inside the phrase
+                double gapMs = phone.positionMs - cursorMs;
+                if (gapMs >= 10.0)
+                {
+                    notes.Add(new PhraseNoteInput(
+                        DurationSeconds: gapMs / 1000.0,
+                        PitchMidi: phone.tone,
+                        PitchOffset: 0f,
+                        Kind: 1,
+                        Language: svSinger.Language,
+                        PhoneTokens: ["sil"]));
+                }
+
                 string raw = (phone.phoneme ?? "").Trim();
                 string[] tokens = dict.ResolveLyricToPhones(raw, svSinger.Language);
                 bool isSil = tokens.Length == 1 && (tokens[0] == "sil" || tokens[0] == "br");
 
+                double durMs = Math.Max(phone.durationMs, 20.0);
                 notes.Add(new PhraseNoteInput(
-                    DurationSeconds: Math.Max(phone.durationMs / 1000.0, 0.02),
+                    DurationSeconds: durMs / 1000.0,
                     PitchMidi: phone.tone,
                     PitchOffset: 0f,
                     Kind: isSil ? 1 : 0,
                     Language: svSinger.Language,
                     PhoneTokens: tokens));
+
+                cursorMs = Math.Max(cursorMs, phone.endMs);
             }
 
-            float[] samples44k = engine.RenderPhrase44k(notes);
+            // Always append 0.5s trailing silence context for smooth release
+            notes.Add(new PhraseNoteInput(
+                DurationSeconds: ContextPadSeconds,
+                PitchMidi: lastTone,
+                PitchOffset: 0f,
+                Kind: 1,
+                Language: svSinger.Language,
+                PhoneTokens: ["sil"]));
+
+            float[] rawSamples44k = engine.RenderPhrase44k(notes);
+
+            // Trim the 0.5s leading context pad (preserving phrase.leadingMs) and trim excess trailing pad
+            int trimLead = (int)Math.Round(ContextPadSeconds * OutputSampleRate);
+            int trimTail = (int)Math.Round(Math.Max(0.0, ContextPadSeconds - TailKeepSeconds) * OutputSampleRate);
+            float[] samples44k;
+            if (rawSamples44k.Length > trimLead)
+            {
+                int remaining = rawSamples44k.Length - trimLead;
+                int keep = Math.Max(0, remaining - trimTail);
+                if (keep == 0) keep = remaining;
+                samples44k = new float[keep];
+                Array.Copy(rawSamples44k, trimLead, samples44k, 0, keep);
+            }
+            else
+            {
+                samples44k = rawSamples44k;
+            }
 
             var result = Layout(phrase);
             result.samples = samples44k;
